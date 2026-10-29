@@ -51,12 +51,15 @@ ATOMIC_FIXED_DOUBLETS = [
 ]
 
 # Density-sensitive doublets: ratio genuinely depends on electron density.
-# Tuple = (rest_blue, rest_red, ratio_lo, ratio_hi) bounding
-# flux_blue / flux_red. Constrained line is the blue member, reference is
-# the red member (matches the app's own worked example for [S II]).
+# Tuple = (rest_constrained, rest_reference, ratio_lo, ratio_hi) bounding
+# flux_constrained / flux_reference, oriented so that ratio_hi is the
+# LOW-density limit ('fix' mode pins it) and ratio_lo the high-density limit.
+# For [S II] the constrained line is 6716 (the app's own worked example);
+# for [O II] it is 3729, because 3729/3726 -- not 3726/3729 -- falls from
+# ~1.5 at low density to ~0.35 at high density (Sanders et al. 2016).
 DENSITY_SENSITIVE_DOUBLETS = [
-    (6716.44, 6730.82, 0.44, 1.45),   # [S II] 6716,6731
-    (3726.03, 3728.82, 0.35, 1.50),   # [O II] 3726,3729 (approximate)
+    (6716.44, 6730.82, 0.44, 1.45),   # [S II] 6716/6731
+    (3728.82, 3726.03, 0.35, 1.50),   # [O II] 3729/3726
 ]
 
 # Balmer decrement: (rest_Hbeta, rest_Halpha, case-B ratio at Te=1e4K, ne=1e2).
@@ -686,20 +689,20 @@ def build_plan(df, scenario, *, split_ionization=False, density_mode='fix',
         plan.summary_lines.append(f'{bright_name}: {text}  (fixed atomic ratio)')
 
     # ── Density-sensitive doublets ───────────────────────────────────────
-    for rest_blue, rest_red, ratio_lo, ratio_hi in DENSITY_SENSITIVE_DOUBLETS:
-        blue = _find_core_line_by_rest(df, core_ids, rest_blue)
-        red = _find_core_line_by_rest(df, core_ids, rest_red)
-        if blue is None or red is None:
+    for rest_con, rest_ref, ratio_lo, ratio_hi in DENSITY_SENSITIVE_DOUBLETS:
+        con = _find_core_line_by_rest(df, core_ids, rest_con)
+        ref = _find_core_line_by_rest(df, core_ids, rest_ref)
+        if con is None or ref is None:
             continue
-        blue_name, red_name = str(blue['Line_Name']), str(red['Line_Name'])
+        con_name, ref_name = str(con['Line_Name']), str(ref['Line_Name'])
         if density_mode == 'float':
-            text = f'flux == {ratio_lo:.4g}..{ratio_hi:.4g} * flux_[{red_name}]'
+            text = f'flux == {ratio_lo:.4g}..{ratio_hi:.4g} * flux_[{ref_name}]'
             note = 'density-sensitive, floated'
         else:
-            text = f'flux == {ratio_hi:.4g} * flux_[{red_name}]'
+            text = f'flux == {ratio_hi:.4g} * flux_[{ref_name}]'
             note = 'density-sensitive, fixed to low-density limit'
-        _append_constraint(plan, blue_name, text)
-        plan.summary_lines.append(f'{blue_name}: {text}  ({note})')
+        _append_constraint(plan, con_name, text)
+        plan.summary_lines.append(f'{con_name}: {text}  ({note})')
 
     # ── Balmer decrement ─────────────────────────────────────────────────
     rest_hbeta, rest_halpha, case_b_ratio = BALMER_PAIR
