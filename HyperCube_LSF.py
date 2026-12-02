@@ -199,24 +199,47 @@ def muse_lsf(model=MUSE_LSF_DEFAULT):
 # ── Keck/KCWI + KCRM ─────────────────────────────────────────────────────────
 #
 # The resolution *element* (FWHM in Angstrom) per grating at the Large slicer,
-# rather than R itself. A grating's FWHM is fixed while R is not, and this is
-# what the MAUNA coadds show: RH1 and RH2 carry SPECRES 1800 @ 6150 A and
-# 2025 @ 6900 A, which is one FWHM (3.42 vs 3.41 A) seen at two wavelengths,
-# not two different resolving powers.
+# rather than R itself. A grating's FWHM is fixed while R is not.
 #
-# ANCHORED marks entries calibrated against SPECRES in this survey's own cubes
-# (Mrk 273, III Zw 035); the rest are nominal published performance and are
-# labelled as unconfirmed wherever they are used.
+# MEASURED (2026-10-09) from unresolved night-sky lines left in the MAUNA
+# coadds by sky subtraction (MAUNA Tools/measure_kcwi_sky_lsf.py): median
+# spectrum of the faintest 30% of spaxels, isolated residual lines, Gaussian
+# fit. The residuals are single-signed and flat-topped (the Large slicer's
+# boxy profile), not the dipoles a wavelength mismatch leaves, so they trace
+# the instrument itself. Median over cubes of the per-cube Gaussian FWHM:
+#   RH2  1.27 A  (17 coadds; per-cube 1.07-1.44)
+#   RH1  1.04 A  (12 coadds; 0.85-1.14)
+#   BH3  0.84 A  ([N I] 5199 airglow, 9 coadds; 0.76-1.10)
+# These are GAUSSIAN-fit widths on purpose: lines are fitted with Gaussians,
+# so an unresolved line returns exactly this width, and the fit's width floor
+# must not sit above it. The half-maximum width of the boxy profile is ~10%
+# larger (RH2 1.39, BH3 0.98 A); using it pinned unresolved lines to the floor.
+# Individual cubes differ by up to ~10%; a cube-specific value, where one has
+# been measured, should be preferred to this table.
+#
+# Do NOT go back to the header SPECRES. The DRP writes R=2025 @ 6900 A for RH2
+# and R=1800 @ 6150 A for RH1 (both ~3.4 A), 2.7-3.3x broader than any sky
+# line in the same cubes -- and nothing in a spectrum can be narrower than the
+# LSF. Using them pinned 10-68% of S/N>=3 H-alpha widths at the floor and
+# inflated those fluxes by 15-22%. The arc-lamp widths once quoted for the
+# survey (RH2 2.1, BH3 1.6 A) are also broader than the sky lines.
+#
+# BH1/BH2 keep the header value (too few clean sky lines to measure). The rest
+# are nominal published performance. Both are labelled unconfirmed wherever
+# they are used.
 
 KCWI_FWHM_LARGE = {
-    'BH1': 1.15, 'BH2': 1.15, 'BH3': 1.15,   # ANCHORED: R=4500 @ 5215 Å
-    'RH1': 3.42,                             # ANCHORED: R=1800 @ 6150 Å
-    'RH2': 3.41,                             # ANCHORED: R=2025 @ 6900 Å
+    'BH3': 0.84,                             # MEASURED (sky lines)
+    'RH1': 1.04,                             # MEASURED (sky lines)
+    'RH2': 1.27,                             # MEASURED (sky lines)
+    'BH1': 1.15, 'BH2': 1.15,                # header SPECRES R=4500 @ 5215 Å
     'BL': 5.00, 'BM': 2.25,                  # nominal
     'RL': 7.00, 'RM1': 6.80, 'RM2': 6.80,    # nominal
-    'RH3': 3.42, 'RH4': 3.42,                # nominal (same RH family)
+    'RH3': 1.27, 'RH4': 1.27,                # nominal: assumed as RH2
 }
-KCWI_ANCHORED = {'BH1', 'BH2', 'BH3', 'RH1', 'RH2'}
+# Entries backed by a measurement in this survey's own cubes. Everything else
+# is labelled "(nominal, unconfirmed for this grating)".
+KCWI_ANCHORED = {'BH3', 'RH1', 'RH2'}
 # The slice is the entrance aperture, so a narrower slicer resolves
 # proportionally better: Large 1.35", Medium 0.69", Small 0.35".
 KCWI_SLICER_GAIN = {'LARGE': 1.0, 'MEDIUM': 2.0, 'SMALL': 4.0}

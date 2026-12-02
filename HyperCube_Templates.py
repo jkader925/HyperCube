@@ -889,6 +889,11 @@ def reference_amplitude(data, wavelengths, regions_obs, ref_xy=None, border=3):
 def lsf_for_cube(header, wavelengths, muse_model=hlsf.MUSE_LSF_DEFAULT):
     """The instrument LSF for a cube, from its own header."""
     instrument = str(header.get('INSTRUME', '')).strip().upper()
+    if instrument == 'CIK-MOCK':
+        # CiK generator cubes state their (constant) resolving power in the header.
+        R = _as_float(header.get('RESOL', header.get('SPECRES')))
+        if np.isfinite(R) and R > 0:
+            return hlsf.constant_R(R, f'CiK mock, constant R = {R:g}')
     if 'MUSE' in instrument:
         return hlsf.muse_lsf(muse_model)
     if 'KCWI' in instrument or 'KCRM' in instrument:

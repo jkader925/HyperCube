@@ -22,6 +22,13 @@ from lmfit import Model, Parameters
 
 import HyperCube_ModelFunctions
 import HyperCube_Noise
+import HyperCube_FastExpr
+
+# Constraint expressions as compiled bytecode instead of asteval's tree walk:
+# bit-identical, ~half of fit time saved (HyperCube_FastExpr). Installed at import
+# so the GUI, batch and every spawned pool worker get it. HYPERCUBE_ASTEVAL=1
+# turns it off.
+HyperCube_FastExpr.install()
 
 try:
     import HyperCube_pPXF as hcppxf
@@ -30,6 +37,17 @@ except Exception:        # pPXF optional
 
 
 C_KMS = 299792.458
+
+
+def default_workers():
+    """Default number of fit-worker processes: every logical CPU but one.
+
+    The one left over keeps the GUI / parent process responsive. Efficiency
+    cores are included on purpose: on a 6P+4E Apple-silicon Mac, a 3114-spaxel
+    two-component cube took 45.7 s with 9 workers vs 51.7 s with the 6
+    performance cores alone (2026-12-02) — slower cores still add throughput.
+    """
+    return max(1, (os.cpu_count() or 2) - 1)
 
 
 # ── small helpers (mirrors of the ones in HyperCube.py) ──────────────────────
@@ -81,7 +99,7 @@ def shift_line_centroids(params, v_kms):
 def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
              n_workers, err_cube=None, sigma_label=None, sequential=False,
              max_nfev=512, stellar_specs=(), stellar_mask=None,
-             progress_cb=None, is_cancelled=None, seed_vel=None):
+             progress_cb=None, is_cancelled=None, seed_vel=None, prior_spec=None):
     """Fit `gated` spaxels across a process pool. Returns `(line_rows, stellar_rows)`.
 
     Lifted out of `FitParamsWindow._fit_cube_parallel`; the only things that
@@ -98,6 +116,10 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
     `seed_vel`, if given, is a km/s velocity per `gated` spaxel (NaN = none)
     that shifts that spaxel's line centroids before its fit
     (`shift_line_centroids`). None leaves every task exactly as before.
+
+    `prior_spec` (HyperCube_prior.Bundle.prior_spec) turns the CiK prior on:
+    workers load the bundle once in `_worker_init` and bind each spaxel's
+    precomputed context. None leaves every task exactly as before.
     """
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -124,7 +146,7 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
             df=df, df_cont=df_cont, z=z, R=R,
             sequential=bool(sequential), max_nfev=int(max_nfev),
             stellar_specs=list(stellar_specs), stellar_mask=stellar_mask,
-            **err_ctx)
+            prior_spec=prior_spec, **err_ctx)
 
         ras, decs = radec
         tasks = [(int(gated[k][0]), int(gated[k][1]), float(ras[k]), float(decs[k]))
@@ -311,6 +333,78 @@ def build_model(n_regions, n_lines):
     return Model(maker.model_function)
 
 
+class CikPriorModel(Model):
+    """`model` with the CiK prior's pseudo-residual appended (CiK_Spec §4.1).
+
+    Same function, same parameters, same `eval`/`best_fit`; only the residual
+    the optimizer minimizes gains one element, sqrt(2λ·max(0, lnp_max − ln p)).
+    Holds no torch state itself: `prior` does the scoring.
+    """
+
+    def __init__(self, base, prior):
+        super().__init__(base.func)
+        self.cik_prior = prior
+
+    def _residual(self, params, data, weights, **kwargs):
+        diff = super()._residual(params, data, weights, **kwargs)
+        return np.concatenate([np.asarray(diff, dtype=float).ravel(),
+                               self.cik_prior.residual(self.eval(params, **kwargs))])
+
+
+def cik_prior_fit(model, y, params, wavelengths, max_nfev, df, weights, scale_covar,
+                  sequential, prior):
+    """MAP under χ² − 2λ·ln p(M|C): annealed, two starts, lowest objective wins.
+
+    A learned density is clamped at a floor far below its training support, so
+    an ordinary noise-fitting solution sits on a FLAT plateau of the prior and a
+    local optimizer started there never feels it (gate v0.2, 2026-11-04: the
+    closest-to-truth model had the lowest objective in every tested spaxel, yet
+    the prior-on fits stopped far from it). So each chain first fits under the
+    prior softened by its `anneal` temperatures (largest first), then at the
+    prior's own temperature. Chain A starts from the user's model, chain B from
+    the ordinary (prior-off) solution. Both end with the same objective, so
+    their final χ²+prior values compare directly. Priors without `tempered`
+    get a single plain fit.
+
+    Returns (result, off): `off` is the ordinary prior-off fit (None for priors
+    without `tempered`), so the caller can say how far the prior moved the answer.
+    """
+    def plain(p):
+        if sequential:
+            return staged_fit(model, y, p, wavelengths, max_nfev, df,
+                              weights=weights, scale_covar=scale_covar)
+        return model.fit(y, p, x=wavelengths, max_nfev=max_nfev,
+                         weights=weights, scale_covar=scale_covar)
+
+    # Budgets (2026-11-05, 96-spaxel comparison): annealing passes need not converge
+    # tightly, only find the basin. 150/400 evaluations at tol 1e-7 reach the same
+    # objective as 512/512 at 1.5e-8 (median J +0.6) in half the time.
+    anneal_nfev = int(getattr(prior, 'anneal_nfev', max_nfev))
+    final_nfev = int(getattr(prior, 'final_nfev', max_nfev))
+    tol = getattr(prior, 'tol', None)
+    fit_kws = {} if tol is None else {'ftol': tol, 'xtol': tol}
+
+    def with_prior(p, pr, n=None):
+        return CikPriorModel(model, pr).fit(y, p, x=wavelengths, max_nfev=n or final_nfev,
+                                            weights=weights, scale_covar=scale_covar,
+                                            fit_kws=dict(fit_kws))
+
+    if not hasattr(prior, 'tempered'):
+        if sequential:
+            return staged_fit(model, y, params, wavelengths, max_nfev, df, weights=weights,
+                              scale_covar=scale_covar, polish_model=CikPriorModel(model, prior)), None
+        return with_prior(params, prior), None
+    anneal = tuple(getattr(prior, 'anneal', ()))
+    off = plain(params)
+    finals = []
+    for start in (params, off.params):
+        p = start
+        for T in anneal:
+            p = with_prior(p, prior.tempered(T), anneal_nfev).params
+        finals.append(with_prior(p, prior))
+    return min(finals, key=lambda r: r.chisqr if np.isfinite(r.chisqr) else np.inf), off
+
+
 # ── component pairs / staged fit (sequential core→outflow) ───────────────────
 def component_pairs(df):
     """Model-order (1-based) index pairs of two-component lines sharing a rest
@@ -332,18 +426,23 @@ def component_pairs(df):
 
 
 def staged_fit(model, y, params, wavelengths, max_nfev, df,
-               weights=None, scale_covar=True):
+               weights=None, scale_covar=True, polish_model=None):
     """Sequential core→outflow fit (breaks the narrow/broad degeneracy). Falls
     back to a single joint fit if there are no narrow/broad pairs or on error.
     `weights` / `scale_covar` are passed to every stage so the reported
-    uncertainties come from the same likelihood as the final joint polish."""
+    uncertainties come from the same likelihood as the final joint polish.
+
+    `polish_model` (CiK prior) replaces `model` in the joint fit and the final
+    polish only: the isolated core-only / broad-only stages propose deliberately
+    incomplete spectra that a spectrum prior would score as implausible."""
+    polish = model if polish_model is None else polish_model
     try:
         pairs = component_pairs(df)
     except Exception:
         pairs = []
     if not pairs:
-        return model.fit(y, params, x=wavelengths, max_nfev=max_nfev,
-                         weights=weights, scale_covar=scale_covar)
+        return polish.fit(y, params, x=wavelengths, max_nfev=max_nfev,
+                          weights=weights, scale_covar=scale_covar)
 
     try:
         broad_amps = {f'amp{i_b}' for (_i_n, i_b) in pairs}
@@ -382,12 +481,12 @@ def staged_fit(model, y, params, wavelengths, max_nfev, df,
         for name, p in p3.items():
             if p.expr is None and name in orig_vary:
                 p.vary = orig_vary[name]
-        return model.fit(y, p3, x=wavelengths, max_nfev=max(64, max_nfev // 2),
-                         weights=weights, scale_covar=scale_covar)
+        return polish.fit(y, p3, x=wavelengths, max_nfev=max(64, max_nfev // 2),
+                          weights=weights, scale_covar=scale_covar)
     except Exception as e:
         print(f"Staged fit fell back to joint fit: {type(e).__name__}: {e}")
-        return model.fit(y, params, x=wavelengths, max_nfev=max_nfev,
-                         weights=weights, scale_covar=scale_covar)
+        return polish.fit(y, params, x=wavelengths, max_nfev=max_nfev,
+                          weights=weights, scale_covar=scale_covar)
 
 
 # ── calibrated goodness-of-fit metrics ───────────────────────────────────────
@@ -555,7 +654,7 @@ def spaxel_noise(spectrum, wavelengths, params, df, df_cont, sigma_in=None,
 # ── the per-spaxel full-model fit ────────────────────────────────────────────
 def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model,
                    df, df_cont, z, max_nfev, sequential, spaxel_xy, ra, dec,
-                   stellar_kin, sigma_in=None, sigma_label=None):
+                   stellar_kin, sigma_in=None, sigma_label=None, prior=None):
     """Fit the full spectral model (continuum of any type per region + a Gaussian
     per line) to ONE spaxel and return a list of per-line result-row dicts (or a
     single error row). Mirrors the body of HyperCube.fit_spaxel exactly, but with
@@ -569,6 +668,9 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
                         error cube), or None to measure the noise empirically
                         from the line-free continuum inside the fit windows.
     sigma_label       : provenance token for `sigma_in` (written to the output).
+    prior             : optional CiK learned prior bound to this spaxel
+                        (HyperCube_prior.SpaxelPrior). None — or not ready, or
+                        λ = 0 — leaves every code path exactly as before.
 
     The fit is weighted by 1/σ inside the fit windows and zero-weighted outside
     them, so the reported `*_std` are propagated measurement errors rather than
@@ -644,8 +746,17 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
     # (that is the historical behaviour).
     scale_covar = weights_scaled is None
 
+    off_result = None
+    use_prior = (prior is not None and getattr(prior, 'ready', False)
+                 and getattr(prior, 'lam', 0) > 0 and weights_scaled is not None)
     try:
-        if sequential:
+        if use_prior:
+            # CiK single seam (CiK_Spec §4.1): the same model, with one extra
+            # pseudo-residual −2λ·ln p(M(θ)|C) appended. Only weighted fits:
+            # without a noise model χ² is not in units the prior can balance.
+            result, off_result = cik_prior_fit(model, spectrum_scaled, params_scaled, wavelengths,
+                                               max_nfev, df, weights_scaled, scale_covar, sequential, prior)
+        elif sequential:
             result = staged_fit(model, spectrum_scaled, params_scaled,
                                 wavelengths, max_nfev, df,
                                 weights=weights_scaled, scale_covar=scale_covar)
@@ -661,8 +772,27 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
         rchisq_w = np.nan
         if weights_scaled is not None:
             _dof = n_used - int(result.nvarys)
-            if _dof > 0 and np.isfinite(result.chisqr):
-                rchisq_w = float(result.chisqr) / _dof
+            # With the prior on, result.chisqr also holds the prior term; the
+            # goodness-of-fit is the DATA χ² (the residual minus its last element).
+            _chisq = (float(np.sum(np.asarray(result.residual)[:-1] ** 2))
+                      if isinstance(result.model, CikPriorModel) else result.chisqr)
+            if _dof > 0 and np.isfinite(_chisq):
+                rchisq_w = float(_chisq) / _dof
+        cik_fields = {}
+        if prior is not None and getattr(prior, 'skip_reason', None):
+            # Outside the prior's support: the ordinary fit, labelled so maps show it.
+            cik_fields = {'cik_applied': False, 'cik_skip': str(prior.skip_reason),
+                          'cik_lambda': 0.0, 'cik_version': str(prior.version),
+                          'cik_ood': bool(prior.ood), 'cik_m2': float(getattr(prior, 'm2', np.nan))}
+        if isinstance(result.model, CikPriorModel):
+            _lp = prior.logp(result.best_fit)
+            cik_fields = {'cik_applied': True, 'cik_logp': _lp, 'cik_lambda': float(prior.lam),
+                          'cik_lambda_requested': float(getattr(prior, 'lam_requested', prior.lam)),
+                          'cik_version': str(prior.version), 'cik_ood': bool(prior.ood),
+                          'cik_m2': float(getattr(prior, 'm2', np.nan))}
+            if off_result is not None and weights_scaled is not None:
+                # How much the prior's answer costs the DATA, vs the ordinary fit.
+                cik_fields['cik_dchi2'] = float(_chisq - off_result.chisqr)
 
         cont_map = {f"x{i + 1}_start": i + 1 for i in range(len(df_cont))}
 
@@ -775,6 +905,21 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
 
             fit_entry.update(cont_params)
             fit_entry.update(qa)
+            fit_entry.update(cik_fields)
+            if cik_fields and off_result is not None and np.isfinite(rest_wavelength):
+                # Did the PRIOR set this line's velocity? The data barely object to its
+                # answer (Δχ² < 4 vs the ordinary fit) yet it differs materially from the
+                # ordinary fit's (> max(25 km/s, 0.3 × the line's σ)). Such velocities are
+                # prior-inferred: mask or label them on maps — in two-valued contexts
+                # (overlapping disks) they err COHERENTLY between neighbours. A heuristic,
+                # not a significance test: the 512-evaluation fits rarely carry a
+                # covariance. Raw cik_dv / cik_dchi2 are written for re-cutting.
+                _v_off = c*(off_result.params[cen_key].value/lam_obs0 - 1)
+                _sig_kms = c*float(result.params[sigma_key].value)/lam_obs0
+                _dv = vel_fit - _v_off
+                fit_entry.update({'cik_vel_off': _v_off, 'cik_dv': _dv,
+                                  'cik_prior_driven': bool(cik_fields.get('cik_dchi2', np.inf) < 4.0
+                                                           and abs(_dv) > max(25.0, 0.3*_sig_kms))})
             rows.append(fit_entry)
 
     except Exception as e:
@@ -873,11 +1018,16 @@ def _worker_init(ctx):
             except Exception as e:
                 print(f"worker stellar prep failed ({spec.get('library')}): {e}")
 
+    prior_spec = ctx.get('prior_spec')
+    if prior_spec is not None:
+        import HyperCube_prior  # torch enters the worker only when the prior is on
+        HyperCube_prior.load_bundle(prior_spec['bundle'], self_test=False)
+
     _W.update(shm=shm, cube=cube, params=params, model=model, df=ctx['df'],
               df_cont=ctx['df_cont'], wavelengths=ctx['wavelengths'], z=ctx['z'],
               R=ctx['R'], sequential=ctx['sequential'], max_nfev=ctx['max_nfev'],
               preps=preps, err_shm=err_shm, err_cube=err_cube,
-              sigma_label=ctx.get('sigma_label'))
+              sigma_label=ctx.get('sigma_label'), prior_spec=prior_spec)
 
 
 def _worker_fit_one(task):
@@ -907,8 +1057,12 @@ def _worker_fit_one(task):
                 'stellar_scale': kin['scale'], 'stellar_chi2': kin['chi2'],
                 'success': True})
 
+    prior = None
+    if _W.get('prior_spec') is not None:
+        import HyperCube_prior
+        prior = HyperCube_prior.spaxel_prior(_W['prior_spec'], i, j)
     line_rows = fit_one_spaxel(
         flux, stellar_baseline, wl, params, _W['model'], _W['df'],
         _W['df_cont'], _W['z'], _W['max_nfev'], _W['sequential'], (i, j),
-        ra, dec, stellar_kin, sigma_in, _W.get('sigma_label'))
+        ra, dec, stellar_kin, sigma_in, _W.get('sigma_label'), prior=prior)
     return line_rows, stellar_rows

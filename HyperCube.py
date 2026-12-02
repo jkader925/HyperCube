@@ -44,13 +44,14 @@ from astropy.io.fits.verify import VerifyWarning
 warnings.filterwarnings('ignore', category=VerifyWarning)
 
 from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QEventLoop
+from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QEventLoop, QEvent, QObject, QPoint, pyqtSignal
 from PyQt5.QtWidgets import (
     QVBoxLayout, QPushButton, QLineEdit, QScrollArea, QGridLayout,
     QWidget, QLabel, QFrame, QMenu, QTextEdit, QMainWindow,
     QHBoxLayout, QMenuBar, QProgressBar, QDialog, QSplashScreen,
     QAction, QSplitter, QFileDialog, QApplication, QGroupBox, QMessageBox,
-    QDockWidget, QComboBox, QScrollBar, QCheckBox, QRadioButton, QButtonGroup)
+    QDockWidget, QComboBox, QScrollBar, QCheckBox, QRadioButton, QButtonGroup,
+    QInputDialog, QFormLayout)
 from PyQt5.QtGui import QFontMetrics, QPixmap, QGuiApplication, QCursor
 from PyQt5.QtGui import QKeySequence
 
@@ -1806,47 +1807,30 @@ def _identify_line(obs_wavelength_AA, redshift):
     return ion_name, nearest_wav
 
 
-def apply_mpl_qss_style(fig, ax, line):
-    """Apply a PyQt5-style QSS theme to the given Matplotlib figure, axes, and line."""
-    
-    # Set the figure (entire canvas) background color
-    fig.patch.set_facecolor('#323232')  # Matches QWidget background
-    
-    # Axis background color
-    ax.set_facecolor('#2E3440')  
-    
-    # Axis labels and title (matches QWidget text color)
-    ax.xaxis.label.set_color('#b1b1b1')
-    ax.yaxis.label.set_color('#b1b1b1')
-    ax.title.set_color('#b1b1b1')
-    
-    # Ticks (color and size)
-    ax.tick_params(axis='x', colors='#b1b1b1', labelsize=12)
-    ax.tick_params(axis='y', colors='#b1b1b1', labelsize=12)
-    
-    # Axis borders (spines)
-    for spine in ax.spines.values():
-        spine.set_edgecolor('#b1b1b1')
-        spine.set_linewidth(0.75)
-    
-    # Grid (optional – enable for a clearer view)
-    ax.grid(color='#4C566A', linestyle='--', linewidth=0.5)
-    
-    if line != None:
-        # Adjust the spectrum line styling
-        line.set_color('whitesmoke')  # Hover color from QPushButton
-        line.set_linewidth(0.75)  # Slightly thicker for better visibility
-    
-    # Legend styling (if needed)
-    # legend = ax.legend()
-    # if legend:
-    #     legend.get_frame().set_facecolor('#2E3440')
-    #     legend.get_frame().set_edgecolor('#D8DEE9')
-    #     plt.setp(legend.get_texts(), color='#D8DEE9')
+def apply_mpl_qss_style(fig, ax, line, adjust_margins=True):
+    """Apply HyperCube's unified studio dark theme to a Matplotlib figure and axes."""
+    fig.patch.set_facecolor('#181b22')
+    ax.set_facecolor('#12151c')
 
-    # Leave enough room for axis labels (tight_layout triggers a compat warning
-    # and can still clip labels on small canvases).
-    fig.subplots_adjust(left=0.10, right=0.97, bottom=0.12, top=0.97)
+    ax.xaxis.label.set_color('#94a3b8')
+    ax.yaxis.label.set_color('#94a3b8')
+    ax.title.set_color('#cbd5e1')
+
+    ax.tick_params(axis='x', colors='#94a3b8', labelsize=ui_fs(8.5))
+    ax.tick_params(axis='y', colors='#94a3b8', labelsize=ui_fs(8.5))
+
+    for spine in ax.spines.values():
+        spine.set_edgecolor('#2b3242')
+        spine.set_linewidth(0.8)
+
+    ax.grid(color='#222836', linestyle='--', linewidth=0.5, alpha=0.8)
+
+    if line is not None:
+        line.set_color('#f1f5f9')
+        line.set_linewidth(0.85)
+
+    if adjust_margins:
+        fig.subplots_adjust(left=0.10, right=0.96, bottom=0.11, top=0.96)
 
 
 # ── multi-extension FITS ingest ──────────────────────────────────────────────
@@ -1996,8 +1980,21 @@ def resolving_power_from_header(header, wl=None):
             lam_mid = float(np.median(w))
 
     # ── Tier 1: the header states R (or a resolution element) directly ──
+    # Except for a KCWI/KCRM grating whose LSF has been MEASURED: the DRP's
+    # SPECRES is 2.7-3.3x broader than the sky lines in those cubes (see
+    # HyperCube_LSF.KCWI_FWHM_LARGE), so the measurement in tier 2 must win.
+    skip_header_R = False
+    if any(s in _header_str(header, 'INSTRUME') for s in ('KCWI', 'KCRM')):
+        b_cw, r_cw = _safe_float(header.get('BCWAVE')), _safe_float(header.get('RCWAVE'))
+        if lam_mid and np.isfinite(b_cw) and np.isfinite(r_cw):
+            g_key = 'BGRATNAM' if abs(lam_mid - b_cw) <= abs(lam_mid - r_cw) else 'RGRATNAM'
+        else:
+            g_key = 'RGRATNAM' if np.isfinite(r_cw) else 'BGRATNAM'
+        skip_header_R = _header_str(header, g_key) in _KCWI_ANCHORED
     for key in ('RESOLVINGP', 'RESOLVING_POWER', 'SPECRES', 'RESOLUTIO',
                 'RESOLUTION', 'R'):
+        if skip_header_R:
+            break
         v = _safe_float(header.get(key))
         if not np.isfinite(v) or v <= 0:
             continue
@@ -2167,21 +2164,66 @@ class SpaxelButton(QPushButton):
         super().__init__(text, *args, **kwargs)
         self.col = col
 
+class _FitDockPanel(QFrame):
+    """Right-column bottom pane hosting FitParamsWindow in L-split studio geometry.
+
+    Exposes a `visibilityChanged` signal matching QDockWidget so all visibility
+    listeners in ViewerWindow and tests stay identical.
+    """
+    visibilityChanged = pyqtSignal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FitParamsDock")
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
+
+    def setWidget(self, w):
+        self._layout.addWidget(w)
+
+    def setVisible(self, visible):
+        was = self.isVisible()
+        super().setVisible(visible)
+        if bool(visible) != was:
+            self.visibilityChanged.emit(bool(visible))
+
+
 class FrameButton(QPushButton):
-    def __init__(self, text, row, col, frame_id, feature, *args, **kwargs):
+    rightClicked = pyqtSignal()
+
+    def __init__(self, text, row, col, frame_id, feature, cell_role=None, *args, **kwargs):
         super().__init__(text, *args, **kwargs)
         self.row = row
         self.col = col
-        self.frame_id = frame_id  # Store frame information in the button
+        self.frame_id = frame_id
         self.feature = feature
-        # Expand horizontally so buttons fill their grid column as the dock is resized
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding,
             QtWidgets.QSizePolicy.Fixed
         )
+        if cell_role:
+            self.set_cell_role(cell_role)
+
+    def set_cell_role(self, role):
+        self.setProperty("cellRole", role)
+        if role in ("input", "inputBounded"):
+            self.setCursor(Qt.IBeamCursor)
+        elif role == "map":
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.rightClicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def minimumSizeHint(self):
-        # Allow buttons to compress below their text width when the dock is narrow
         hint = super().minimumSizeHint()
         return QSize(0, hint.height())
 
@@ -2214,6 +2256,8 @@ class ViewerWindow(QMainWindow):
         self._edit_prev_override = None   # this spaxel's override before Clear (for revert)
         self._edited_overlay_on = False   # show translucent boxes on edited spaxels
         self._edited_overlay_patches = [] # the overlay Rectangle artists
+        self._prior_overlay_on = False    # green shading where the CiK prior acted
+        self._prior_overlay_artist = None
         self._bc_drag_start  = None   # (x, y) in axes data coords at press
         self._bc_vmin0 = None         # vmin at drag start
         self._bc_vmax0 = None         # vmax at drag start
@@ -2286,216 +2330,156 @@ class ViewerWindow(QMainWindow):
             b.setFixedSize(ui_px(size), ui_px(size)); b.setToolTip(tip)
             return b
 
-        # ── Primary toolbar (Open FITS · Fit Parameters · λScale · FScale) ──
-        primary_bar = QHBoxLayout()
-        primary_bar.setContentsMargins(8, 4, 8, 4)
-        primary_bar.setSpacing(8)
-
-        self.open_fits_button = QPushButton("  ⬆  Open FITS", self)
-        self.open_fits_button.setFixedHeight(ui_px(32))
-        self.open_fits_button.setStyleSheet(
-            "QPushButton { background-color: #d7801a; color: white; font-weight: bold;"
-            "  border-radius: 5px; padding: 0 14px; }"
-            "QPushButton:hover { background-color: #ffa02f; }"
-        )
+        # ── Hidden state-holder controls (driven by View / Cube menus & right-click) ──
+        # Kept as attributes on ViewerWindow so session save/restore, draw_image,
+        # and reset_view work identically with zero top-toolbar visual footprint.
+        self.open_fits_button = QPushButton("Open FITS", self)
         self.open_fits_button.clicked.connect(self.open_fits_file)
-        primary_bar.addWidget(self.open_fits_button)
+        self.open_fits_button.hide()
 
-        primary_bar.addWidget(_vsep())
-
-        self.open_fit_params_button = QPushButton("▼  Fit Parameters", self)
-        self.open_fit_params_button.setFixedHeight(ui_px(32))
-        self.open_fit_params_button.setToolTip("Toggle Fit Parameters panel")
-        self.open_fit_params_button.clicked.connect(self.toggle_fit_params_dock)
-        primary_bar.addWidget(self.open_fit_params_button)
-
-        primary_bar.addWidget(_vsep())
-
-        self.WLscalefactor_button = QPushButton("λ Scale", self)
-        self.WLscalefactor_button.setFixedHeight(ui_px(32))
-        self.WLscalefactor_button.setToolTip("Wavelength scale factor")
-        self.WLscalefactor_button.setEnabled(False)
-        self.WLscalefactor_button.clicked.connect(self.press_scaleWL_button)
-        primary_bar.addWidget(self.WLscalefactor_button)
-
-        self.fluxscalefactor_button = QPushButton("F Scale", self)
-        self.fluxscalefactor_button.setFixedHeight(ui_px(32))
-        self.fluxscalefactor_button.setToolTip("Flux scale factor")
-        self.fluxscalefactor_button.setEnabled(False)
-        self.fluxscalefactor_button.clicked.connect(self.press_scaleflux_button)
-        primary_bar.addWidget(self.fluxscalefactor_button)
-
-        primary_bar.addStretch()
-
-        primary_bar_widget = QWidget()
-        primary_bar_widget.setLayout(primary_bar)
-        primary_bar_widget.setFixedHeight(ui_px(42))
-
-        # ── Main layout ─────────────────────────────────────────────────
-        main_layout = QVBoxLayout()
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-        main_layout.addWidget(primary_bar_widget)
-
-        # Horizontal splitter: cube image left, spectrum viewer right
-        self.splitter = QSplitter(Qt.Horizontal)
-
-        # ── Left panel: image toolbar + cube canvas ─────────────────────
-        self.left_panel = QWidget(self)
-        self.left_layout = QVBoxLayout(self.left_panel)
-        self.left_layout.setContentsMargins(0, 0, 0, 0)
-        self.left_layout.setSpacing(0)
-
-        # Image toolbar — all cube display controls above the canvas
-        img_bar = QHBoxLayout()
-        img_bar.setContentsMargins(4, 2, 4, 2)
-        img_bar.setSpacing(3)
-
-        # Zoom
         self._cube_zoom_level = 1.0
         self._zoom_levels = [1/32, 1/16, 1/8, 1/4, 1/2, 1, 2, 4, 8, 16, 32]
 
         self.zoom_out_btn = _tbtn("−", "Zoom out", 24)
         self.zoom_out_btn.clicked.connect(self._cube_zoom_out)
-        img_bar.addWidget(self.zoom_out_btn)
+        self.zoom_out_btn.hide()
 
         self.zoom_combo = QComboBox(self)
-        self.zoom_combo.setFixedHeight(ui_px(24))
-        self.zoom_combo.setMinimumWidth(ui_px(100))
-        self.zoom_combo.setMaximumWidth(ui_px(130))
         self.zoom_combo.addItems([
             "Fit window", "Fit width", "Fit height",
             "3.125%", "6.25%", "12.5%", "25%", "50%",
             "100%", "200%", "400%", "800%", "1600%", "3200%"
         ])
         self.zoom_combo.setCurrentText("100%")
-        self.zoom_combo.setStyleSheet(_combo_qss)
         self.zoom_combo.currentTextChanged.connect(lambda t: [self._cube_zoom_combo_changed(t), self.setFocus()])
-        img_bar.addWidget(self.zoom_combo)
+        self.zoom_combo.hide()
 
         self.zoom_in_btn = _tbtn("+", "Zoom in", 24)
         self.zoom_in_btn.clicked.connect(self._cube_zoom_in)
-        img_bar.addWidget(self.zoom_in_btn)
+        self.zoom_in_btn.hide()
 
-        img_bar.addWidget(_vsep())
-
-        # Stretch + Scale
         self.stretch_combo = QComboBox(self)
-        self.stretch_combo.setFixedHeight(ui_px(24))
-        self.stretch_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.stretch_combo.addItems(["minmax", "99.9%", "99.5%", "99%", "98%", "95%", "zscale", "manual"])
         self.stretch_combo.setCurrentText("99%")
-        self.stretch_combo.setToolTip("Image stretch (clip level)")
-        self.stretch_combo.setStyleSheet(_combo_qss)
         self.stretch_combo.currentTextChanged.connect(lambda _: [self._cube_redraw_with_current_settings(), self.setFocus()])
-        img_bar.addWidget(self.stretch_combo)
+        self.stretch_combo.hide()
 
         self.scale_combo = QComboBox(self)
-        self.scale_combo.setFixedHeight(ui_px(24))
-        self.scale_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.scale_combo.addItems(["Linear", "Log", "Square root", "Squared", "Asinh"])
         self.scale_combo.setCurrentText("Linear")
-        self.scale_combo.setToolTip("Image scaling (transfer function)")
-        self.scale_combo.setStyleSheet(_combo_qss)
         self.scale_combo.currentTextChanged.connect(lambda _: [self._cube_redraw_with_current_settings(), self.setFocus()])
-        img_bar.addWidget(self.scale_combo)
+        self.scale_combo.hide()
 
-        img_bar.addWidget(_vsep())
-
-        # Colormap + Reset
         self.cube_cmap_combo = QComboBox(self)
-        self.cube_cmap_combo.setFixedHeight(ui_px(24))
-        self.cube_cmap_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.cube_cmap_combo.addItems(['gray','gray_r','viridis','plasma','inferno','magma','hot','cool','Blues','Reds','Greens','bwr','seismic'])
         self.cube_cmap_combo.setCurrentText('gray')
-        self.cube_cmap_combo.setToolTip("Cube image colormap")
-        self.cube_cmap_combo.setStyleSheet(_combo_qss)
         self.cube_cmap_combo.currentTextChanged.connect(
             lambda cmap: [setattr(self, '_last_cmap', cmap), self._cube_redraw_with_current_settings(), self.setFocus()]
         )
-        img_bar.addWidget(self.cube_cmap_combo)
+        self.cube_cmap_combo.hide()
 
         self.reset_view_btn = QPushButton("Reset", self)
-        self.reset_view_btn.setFixedHeight(ui_px(24))
-        self.reset_view_btn.setToolTip("Reset to original view: gray colormap, default zoom and scaling")
         self.reset_view_btn.clicked.connect(self._cube_reset_view)
-        img_bar.addWidget(self.reset_view_btn)
+        self.reset_view_btn.hide()
 
-        img_bar.addWidget(_vsep())
-
-        # S/N mask contour toggle. Checkable, because it is a display state
-        # that persists across redraws rather than a one-shot draw.
-        self.snr_contour_toggle = QPushButton('S/N mask', self)
-        self.snr_contour_toggle.setCheckable(True)
-        self.snr_contour_toggle.setFixedHeight(ui_px(24))
-        self.snr_contour_toggle.setToolTip(
-            'Show the S/N mask as a red contour at the current threshold.\n'
-            'Stays on through colormap, stretch, rotation, mask and map changes.')
-        self.snr_contour_toggle.toggled.connect(self.set_snr_contour_visible)
-        img_bar.addWidget(self.snr_contour_toggle)
-
-        img_bar.addWidget(_vsep())
-
-        # Rotate / flip buttons — formerly the floating side panel
         self._cube_rotation = 0
-        # S/N mask contour: a display preference that outlives any redraw.
         self._show_snr_contour = False
         self._snr_contour = None
         self._cube_flip_h = False
         self._cube_flip_v = False
         self._cube_coords_mode = "xy"
-
-        _xform_btns = [
-            ("⟳", "Rotate 90° clockwise",         lambda: self._cube_rotate(90)),
-            ("⟲", "Rotate 90° counter-clockwise",  lambda: self._cube_rotate(-90)),
-            ("⇔", "Flip horizontal",               lambda: self._cube_flip('h')),
-            ("⇕", "Flip vertical",                 lambda: self._cube_flip('v')),
-        ]
+        self.snr_contour_toggle = None
         self._xform_buttons = []
-        for label, tip, fn in _xform_btns:
-            b = _tbtn(label, tip, 28)
-            b.clicked.connect(fn)
-            b.setEnabled(False)
-            img_bar.addWidget(b)
-            self._xform_buttons.append(b)
+        self._xform_actions = []
+        self._data_loaded = False
 
-        self.coords_toggle_btn = QPushButton("X/Y", self)
-        self.coords_toggle_btn.setFixedSize(ui_px(40), ui_px(24))
-        self.coords_toggle_btn.setToolTip("Toggle between X/Y pixel and RA/Dec axis labels")
-        self.coords_toggle_btn.clicked.connect(self._cube_toggle_coords)
-        img_bar.addWidget(self.coords_toggle_btn)
-
-        img_bar.addWidget(_vsep())
-
-        # Background image + opacity slider
         self.bkg_image_btn = QPushButton("🌌 Bkg", self)
-        self.bkg_image_btn.setFixedHeight(ui_px(24))
-        self.bkg_image_btn.setToolTip("Overlay background image (HST/Chandra) — requires resolved source")
         self.bkg_image_btn.setEnabled(False)
         self.bkg_image_btn.clicked.connect(self._show_bkg_image_dialog)
-        img_bar.addWidget(self.bkg_image_btn)
+        self.bkg_image_btn.hide()
+
+        self._cube_opacity_lbl = QLabel("α:", self)
+        self._cube_opacity_lbl.hide()
 
         self.cube_opacity_slider = QtWidgets.QSlider(Qt.Horizontal, self)
         self.cube_opacity_slider.setRange(0, 100)
         self.cube_opacity_slider.setValue(100)
-        self.cube_opacity_slider.setFixedWidth(ui_px(70))
-        self.cube_opacity_slider.setFixedHeight(ui_px(20))
-        self.cube_opacity_slider.setToolTip("Cube overlay opacity")
-        self.cube_opacity_slider.setVisible(False)
         self.cube_opacity_slider.valueChanged.connect(self._cube_opacity_changed)
-        img_bar.addWidget(self.cube_opacity_slider)
+        self.cube_opacity_slider.hide()
 
-        # No trailing stretch: the toolbar hugs its content so it can be
-        # left-aligned in the secondary toolbar row above the panels. The
-        # toolbar is added to that row (not the cube panel) further below, so
-        # resizing the panel never hides it.
-        img_bar_widget = QWidget()
-        img_bar_widget.setLayout(img_bar)
-        img_bar_widget.setFixedHeight(ui_px(30))
-        # The cube panel now holds only the canvas, so it can shrink freely.
-        self.left_panel.setMinimumWidth(ui_px(120))
+        self._show_residuals = True
+        self._spec_err_band = None
+        self._resid_err_band = None
+        self.resid_ax = None
+        self.resid_line = None
 
-        # Canvas + scrollbars
+        # ── Main L-Split Studio Layout ───────────────────────────────────
+        # Left column: Full-height 2D Cube / Parameter Map + Map Switcher HUD
+        # Right column: Vertical splitter (Top = Spectrum + Residuals, Bottom = Fit Panel)
+        main_layout = QVBoxLayout()
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+
+        # ── Left panel: Cube HUD + Full-Height Cube Canvas ───────────────
+        self.left_panel = QWidget(self)
+        self.left_layout = QVBoxLayout(self.left_panel)
+        self.left_layout.setContentsMargins(0, 0, 0, 0)
+        self.left_layout.setSpacing(0)
+        self.left_panel.setMinimumWidth(ui_px(180))
+
+        self.cube_hud_bar = QFrame(self.left_panel)
+        self.cube_hud_bar.setObjectName("canvas_hud")
+        self.cube_hud_bar.setFixedHeight(ui_px(28))
+        cube_hud = QHBoxLayout(self.cube_hud_bar)
+        cube_hud.setContentsMargins(8, 2, 8, 2)
+        cube_hud.setSpacing(5)
+
+        self.map_switcher_btn = QPushButton("Map: White Light ▾", self.cube_hud_bar)
+        self.map_switcher_btn.setProperty("cellRole", "hud")
+        self.map_switcher_btn.setFixedHeight(ui_px(22))
+        self.map_switcher_btn.setToolTip("Switch displayed 2D map (White Light, Quality, Line Velocity / σ / Flux)")
+        self.map_switcher_btn.clicked.connect(self._show_map_switcher_menu)
+        cube_hud.addWidget(self.map_switcher_btn)
+
+        self.map_reset_btn = QPushButton("✕", self.cube_hud_bar)
+        self.map_reset_btn.setProperty("cellRole", "hud")
+        self.map_reset_btn.setFixedSize(ui_px(22), ui_px(22))
+        self.map_reset_btn.setToolTip("Return to White-Light cube image")
+        self.map_reset_btn.clicked.connect(self._show_white_light_image)
+        self.map_reset_btn.hide()
+        cube_hud.addWidget(self.map_reset_btn)
+
+        cube_hud.addStretch()
+
+        self.selfsky_badge_lbl = QLabel("Self-Sky", self.cube_hud_bar)
+        self.selfsky_badge_lbl.setStyleSheet(
+            f"color: #fbbf24; background: #362815; border: 1px solid #d97706;"
+            f" border-radius: 3px; padding: 1px 6px; {ui_font_css('small')}")
+        self.selfsky_badge_lbl.setToolTip("Self-sky subtraction is active on this cube")
+        self.selfsky_badge_lbl.hide()
+        cube_hud.addWidget(self.selfsky_badge_lbl)
+
+        self.snr_hud_btn = QPushButton("S/N Gate", self.cube_hud_bar)
+        self.snr_hud_btn.setProperty("cellRole", "hud")
+        self.snr_hud_btn.setCheckable(True)
+        self.snr_hud_btn.setFixedHeight(ui_px(22))
+        self.snr_hud_btn.setToolTip("Show/hide the red S/N fit-gate contour")
+        self.snr_hud_btn.toggled.connect(self.set_snr_contour_visible)
+        cube_hud.addWidget(self.snr_hud_btn)
+
+        self.lock_hud_btn = QPushButton("Hover", self.cube_hud_bar)
+        self.lock_hud_btn.setProperty("cellRole", "hud")
+        self.lock_hud_btn.setCheckable(True)
+        self.lock_hud_btn.setFixedHeight(ui_px(22))
+        self.lock_hud_btn.setToolTip("Lock / unlock the current spaxel (Shortcut: L)")
+        self.lock_hud_btn.clicked.connect(lambda _c=False: self._toggle_spaxel_lock())
+        cube_hud.addWidget(self.lock_hud_btn)
+
+        self.left_layout.addWidget(self.cube_hud_bar)
+
+        # Canvas + overlay-style scrollbars
         self.canvas = FigureCanvas(plt.Figure())
         self._init_placeholder_canvas()
 
@@ -2510,13 +2494,6 @@ class ViewerWindow(QMainWindow):
         self.cube_hbar.setValue(500);     self.cube_vbar.setValue(500)
         self.cube_hbar.setSingleStep(20); self.cube_vbar.setSingleStep(20)
         self.cube_hbar.setPageStep(100);  self.cube_vbar.setPageStep(100)
-        _bar_qss = (
-            "QScrollBar:horizontal { height: 14px; }"
-            "QScrollBar:vertical   { width:  14px; }"
-            "QScrollBar::handle:horizontal { min-width:  30px; }"
-            "QScrollBar::handle:vertical   { min-height: 30px; }"
-        )
-        self.cube_hbar.setStyleSheet(_bar_qss); self.cube_vbar.setStyleSheet(_bar_qss)
         self.cube_hbar.hide(); self.cube_vbar.hide()
         self._cube_scrollbar_updating = False
         self.cube_hbar.valueChanged.connect(self._cube_scrollbar_pan)
@@ -2527,95 +2504,131 @@ class ViewerWindow(QMainWindow):
         canvas_grid_layout.addWidget(self.cube_hbar, 1, 0)
         canvas_grid_layout.setColumnStretch(0, 1)
         canvas_grid_layout.setRowStretch(0, 1)
-        self.left_layout.addWidget(canvas_grid)
+        self.left_layout.addWidget(canvas_grid, 1)
         self.left_panel.setLayout(self.left_layout)
         self.splitter.addWidget(self.left_panel)
 
-        # ── Right panel: spectrum toolbar + canvas ──────────────────────
+        # ── Right column: Vertical splitter (Spectrum top / Fit Panel bottom) ──
+        self.right_splitter = QSplitter(Qt.Vertical)
+        self.right_splitter.setHandleWidth(5)
+
         self.right_panel = QWidget(self)
         self.right_layout = QVBoxLayout(self.right_panel)
         self.right_layout.setContentsMargins(0, 0, 0, 0)
         self.right_layout.setSpacing(0)
 
-        spec_bar = QHBoxLayout()
-        spec_bar.setContentsMargins(4, 2, 4, 2)
-        spec_bar.setSpacing(4)
+        self.spec_hud_bar = QFrame(self.right_panel)
+        self.spec_hud_bar.setObjectName("canvas_hud")
+        self.spec_hud_bar.setFixedHeight(ui_px(28))
+        spec_hud = QHBoxLayout(self.spec_hud_bar)
+        spec_hud.setContentsMargins(8, 2, 8, 2)
+        spec_hud.setSpacing(4)
 
-        _cml = QLabel("Channel map:")
-        _cml.setStyleSheet(f"color: #aaa; {ui_font_css('small')}")
+        self.spec_title_lbl = QLabel("Spectrum", self.spec_hud_bar)
+        self.spec_title_lbl.setStyleSheet(
+            f'color: #cbd5e1; font-family: "Menlo", "Monaco"; {ui_font_css("small")}')
+        spec_hud.addWidget(self.spec_title_lbl)
+
+        spec_hud.addStretch()
+
+        # Contextual channel-map stepper inside the Spectrum HUD (visible only when C-window active)
+        spec_bar = QHBoxLayout()
+        spec_bar.setContentsMargins(0, 0, 4, 0)
+        spec_bar.setSpacing(2)
+
+        _cml = QLabel("Chan:")
+        _cml.setStyleSheet(f"color: #94a3b8; {ui_font_css('small')}")
         spec_bar.addWidget(_cml)
 
         self.chanmap_prev_btn = QPushButton("−", self)
-        self.chanmap_prev_btn.setFixedSize(ui_px(24), ui_px(24))
+        self.chanmap_prev_btn.setProperty("cellRole", "hud")
+        self.chanmap_prev_btn.setFixedSize(ui_px(20), ui_px(20))
         self.chanmap_prev_btn.setToolTip("Shift channel map selection left by 1 pixel")
         self.chanmap_prev_btn.clicked.connect(lambda: self._chanmap_shift(-1))
         spec_bar.addWidget(self.chanmap_prev_btn)
 
         self.chanmap_centre_btn = SpaxelButton("Pixel: —", "Channel centre")
-        self.chanmap_centre_btn.setFixedHeight(ui_px(24))
-        self.chanmap_centre_btn.setMinimumWidth(ui_px(90))
+        self.chanmap_centre_btn.setProperty("cellRole", "hud")
+        self.chanmap_centre_btn.setFixedHeight(ui_px(20))
+        self.chanmap_centre_btn.setMinimumWidth(ui_px(76))
         self.chanmap_centre_btn.setToolTip("Centre pixel of channel map selection — click to edit")
         self.chanmap_centre_btn.clicked.connect(self._chanmap_centre_clicked)
         spec_bar.addWidget(self.chanmap_centre_btn)
 
         self.chanmap_next_btn = QPushButton("+", self)
-        self.chanmap_next_btn.setFixedSize(ui_px(24), ui_px(24))
+        self.chanmap_next_btn.setProperty("cellRole", "hud")
+        self.chanmap_next_btn.setFixedSize(ui_px(20), ui_px(20))
         self.chanmap_next_btn.setToolTip("Shift channel map selection right by 1 pixel")
         self.chanmap_next_btn.clicked.connect(lambda: self._chanmap_shift(+1))
         spec_bar.addWidget(self.chanmap_next_btn)
 
-        # No trailing stretch: hugs content. Placed in the secondary toolbar
-        # row above the panels (not inside the spectrum panel), so it stays
-        # visible when the panels are resized.
         self.spec_bar_widget = QWidget()
         self.spec_bar_widget.setLayout(spec_bar)
-        self.spec_bar_widget.setFixedHeight(ui_px(30))
+        self.spec_bar_widget.setFixedHeight(ui_px(22))
         self.spec_bar_widget.hide()
+        spec_hud.addWidget(self.spec_bar_widget)
 
+        # Interactive drawing tool pills (teach shortcuts & highlight active drawing mode)
+        self._tool_pills = {}
+        for _tkey, _tlbl, _ttip in (
+            ('D', 'D·Lin',    'Linear continuum: move cursor over spectrum and press D at start & end'),
+            ('S', 'S·Spline', 'Spline continuum: press S over spectrum to add knots, Enter to finish'),
+            ('P', 'P·Poly',   'Polynomial continuum: press P at start & end of wavelength range'),
+            ('G', 'G·Line',   'Gaussian line: press G inside a region to place & size a line'),
+            ('C', 'C·Chan',   'Channel map: hold C and drag on spectrum (X / V for sidebands)'),
+        ):
+            tb = QPushButton(_tlbl, self.spec_hud_bar)
+            tb.setProperty("cellRole", "hud")
+            tb.setCheckable(True)
+            tb.setFixedHeight(ui_px(20))
+            tb.setToolTip(_ttip)
+            tb.clicked.connect(lambda _c=False, k=_tkey, tip=_ttip: self._on_tool_pill_clicked(k, tip))
+            spec_hud.addWidget(tb)
+            self._tool_pills[_tkey] = tb
+
+        self.resid_toggle_btn = QPushButton("±Res", self.spec_hud_bar)
+        self.resid_toggle_btn.setProperty("cellRole", "hud")
+        self.resid_toggle_btn.setCheckable(True)
+        self.resid_toggle_btn.setChecked(True)
+        self.resid_toggle_btn.setFixedHeight(ui_px(20))
+        self.resid_toggle_btn.setToolTip("Show/hide the Data − Model residual & ±1σ strip below the spectrum")
+        self.resid_toggle_btn.toggled.connect(self.set_residuals_visible)
+        spec_hud.addWidget(self.resid_toggle_btn)
+
+        self.right_layout.addWidget(self.spec_hud_bar)
         self.right_panel.setLayout(self.right_layout)
-        self.splitter.addWidget(self.right_panel)
+        self.right_splitter.addWidget(self.right_panel)
 
-        self.splitter.setSizes([600, 800])
-        self.splitter.setStretchFactor(0, 1)
-        self.splitter.setStretchFactor(1, 2)
-        self.splitter.setHandleWidth(6)
+        self.splitter.addWidget(self.right_splitter)
+
+        self.splitter.setSizes([520, 880])
+        self.splitter.setStretchFactor(0, 2)
+        self.splitter.setStretchFactor(1, 3)
+        self.splitter.setHandleWidth(5)
         self.splitter.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
 
-        # ── Secondary toolbar row (above the panels, full width) ────────
-        # Cube/image controls (left) and channel-map controls (right) live here,
-        # OUTSIDE the splitter, so resizing the panels never hides them.
-        secondary_bar = QHBoxLayout()
-        secondary_bar.setContentsMargins(4, 0, 4, 0)
-        secondary_bar.setSpacing(6)
-        secondary_bar.addWidget(img_bar_widget)
-        secondary_bar.addStretch()
-        secondary_bar.addWidget(self.spec_bar_widget)
-        secondary_bar_widget = QWidget()
-        secondary_bar_widget.setLayout(secondary_bar)
-        secondary_bar_widget.setFixedHeight(ui_px(34))
-        main_layout.addWidget(secondary_bar_widget)
-
         main_layout.addWidget(self.splitter, stretch=1)
 
-        # ── Status bar ─────────────────────────────────────────────────
+        # ── Status bar (Target Metadata pills left · File/Coords/Fit Panel right) ──
         self.status_bar = self.statusBar()
         self.status_bar.setStyleSheet(
-            f"QStatusBar {{ background: #2b2b2b; color: #aaa; {ui_font_css('small')} border-top: 1px solid #444; }}"
+            f"QStatusBar {{ background: #14171f; color: #94a3b8; {ui_font_css('small')} border-top: 1px solid #252b38; }}"
             "QStatusBar::item { border: none; }"
         )
-        self._sb_file    = QLabel("No file loaded")
-        self._sb_spaxel  = QLabel("")
-        self._sb_radec   = QLabel("")
-        self._sb_snr     = QLabel("")
-        for lbl in (self._sb_file, self._sb_spaxel, self._sb_radec, self._sb_snr):
-            lbl.setStyleSheet("color: #ccc; padding: 0 8px;")
-            self.status_bar.addPermanentWidget(lbl)
 
-        # Load progress. Reading a cube takes long enough to look like a hang,
-        # so it reports itself where the filename will end up: the bar is
-        # inserted before `_sb_file` and that label is hidden while it runs, so
-        # the bar occupies the label's place instead of shifting the row.
+        _name = df_obs.loc[0, 'sourcename']     if len(df_obs) > 0 else ''
+        _z    = df_obs.loc[0, 'redshift']       if len(df_obs) > 0 else ''
+        _rp   = df_obs.loc[0, 'resolvingpower'] if len(df_obs) > 0 else ''
+        self.source_name_button     = SpaxelButton(f'Source: {_name}', 'Source Name')
+        self.source_redshift_button = SpaxelButton(f'z: {_z}',         'Source Redshift')
+        self.resolving_power_button = SpaxelButton(f'R: {_rp}',        'Resolving Power')
+        for _obtn in (self.source_name_button,
+                      self.source_redshift_button,
+                      self.resolving_power_button):
+            _obtn.setFixedHeight(ui_px(22))
+            self.status_bar.addWidget(_obtn)
+
         self._sb_load = QProgressBar()
         self._sb_load.setRange(0, 100)
         self._sb_load.setTextVisible(True)
@@ -2627,21 +2640,31 @@ class ViewerWindow(QMainWindow):
             f" background: #1e1e1e; color: #eee; text-align: center; {ui_font_css('small')} }}"
             "QProgressBar::chunk { background-color: #3fbf5f; border-radius: 2px; }")
         self._sb_load.hide()
-        self.status_bar.insertPermanentWidget(0, self._sb_load)
+        self.status_bar.addPermanentWidget(self._sb_load)
         self._loading_file = False
+
+        self._sb_file    = QLabel("No file loaded")
+        self._sb_spaxel  = QLabel("")
+        self._sb_radec   = QLabel("")
+        self._sb_snr     = QLabel("")
+        for lbl in (self._sb_file, self._sb_spaxel, self._sb_radec, self._sb_snr):
+            lbl.setStyleSheet("color: #ccc; padding: 0 8px;")
+            self.status_bar.addPermanentWidget(lbl)
+
+        self.open_fit_params_button = QPushButton("▼  Fit Parameters", self)
+        self.open_fit_params_button.setFixedHeight(ui_px(22))
+        self.open_fit_params_button.setToolTip("Toggle Fit Parameters panel (Cmd/Ctrl+J)")
+        self.open_fit_params_button.clicked.connect(self.toggle_fit_params_dock)
+        self.status_bar.addPermanentWidget(self.open_fit_params_button)
 
         # Set up central widget
         central_widget = QWidget()
         central_widget.setLayout(main_layout)
         self.setCentralWidget(central_widget)
 
-        # Set menu bar
-        self.setMenuBar(self.create_menu_bar_VisualizerWindow())
-
         # Handle and separator styles are defined in QDarkOrange_style.qss
 
         # Ensure the window comes to the front
-        # self.show()
         self.raise_()
         self.activateWindow()
 
@@ -2650,6 +2673,7 @@ class ViewerWindow(QMainWindow):
         self.canvas.mpl_connect('scroll_event', self._cube_on_scroll)
         self.canvas.mpl_connect('button_press_event', self._cube_pan_start)
         self.canvas.mpl_connect('button_press_event', self._cube_bc_press)
+        self.canvas.mpl_connect('button_press_event', self._on_cube_context_menu)
         self.canvas.mpl_connect('motion_notify_event', self._cube_pan_move)
         self.canvas.mpl_connect('motion_notify_event', self._cube_bc_drag)
         self.canvas.mpl_connect('button_release_event', self._cube_pan_end)
@@ -2670,6 +2694,11 @@ class ViewerWindow(QMainWindow):
         for _w in self.findChildren(QtWidgets.QWidget):
             if _w.acceptDrops():
                 _w.setAcceptDrops(False)
+
+        # Eagerly construct the Fit Parameters dock (initially hidden) so every
+        # top-of-screen menu action works immediately on launch.
+        self._init_fit_params_dock()
+        self.setMenuBar(self.create_menu_bar_VisualizerWindow())
 
     # ── Cube viewport zoom ────────────────────────────────────────────────────
 
@@ -3135,6 +3164,12 @@ class ViewerWindow(QMainWindow):
         if getattr(self, 'snr_contour_toggle', None) is not None:
             b = self.snr_contour_toggle
             b.blockSignals(True); b.setChecked(self._show_snr_contour); b.blockSignals(False)
+        act = getattr(self, '_act_snr_contour', None)
+        if act is not None:
+            act.blockSignals(True); act.setChecked(self._show_snr_contour); act.blockSignals(False)
+        hbtn = getattr(self, 'snr_hud_btn', None)
+        if hbtn is not None:
+            hbtn.blockSignals(True); hbtn.setChecked(self._show_snr_contour); hbtn.blockSignals(False)
         self.draw_snr_contour()
 
     def _cube_transform_coords(self, xd, yd):
@@ -3210,12 +3245,19 @@ class ViewerWindow(QMainWindow):
         mode = getattr(self, '_cube_coords_mode', 'xy')
         if mode == 'xy':
             self._cube_coords_mode = 'radec'
-            self.coords_toggle_btn.setText('RA/Dec')
+            if getattr(self, 'coords_toggle_btn', None) is not None:
+                self.coords_toggle_btn.setText('RA/Dec')
             self._cube_apply_radec_labels()
         else:
             self._cube_coords_mode = 'xy'
-            self.coords_toggle_btn.setText('X/Y')
+            if getattr(self, 'coords_toggle_btn', None) is not None:
+                self.coords_toggle_btn.setText('X/Y')
             self._cube_apply_xy_labels()
+        act = getattr(self, '_act_radec_coords', None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(self._cube_coords_mode == 'radec')
+            act.blockSignals(False)
         self.canvas.draw_idle()
 
     def _cube_apply_xy_labels(self):
@@ -3261,9 +3303,18 @@ class ViewerWindow(QMainWindow):
     # ── Background HST image overlay ──────────────────────────────────────────
 
     def _show_bkg_image_dialog(self):
-        """Open dialog to select/fetch an HST background image and adjust its display."""
+        """Open modeless floating tool window to fetch an HST/Chandra background image and adjust alignment & opacity."""
+        existing = getattr(self, '_bkg_dlg', None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            return
         dialog = QDialog(self)
-        dialog.setWindowTitle('Background Image')
+        dialog.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint |
+                              Qt.CustomizeWindowHint | Qt.WindowTitleHint |
+                              Qt.WindowCloseButtonHint)
+        dialog.setModal(False)
+        dialog.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        dialog.setWindowTitle('Background Image & WCS Alignment')
         dialog.setMinimumWidth(ui_px(380))
         layout = QVBoxLayout(dialog)
         layout.setSpacing(6)
@@ -3353,6 +3404,23 @@ class ViewerWindow(QMainWindow):
         bkg_contrast_slider.setFixedHeight(ui_px(20))
         contrast_row.addWidget(bkg_contrast_slider)
         layout.addLayout(contrast_row)
+
+        # Cube overlay opacity slider (synced with the toolbar slider so the user
+        # can fade the cube while aligning X/Y without closing this dialog)
+        opacity_row = QHBoxLayout()
+        opacity_row.addWidget(QLabel('Cube opacity:'))
+        dlg_opacity_slider = QtWidgets.QSlider(Qt.Horizontal)
+        dlg_opacity_slider.setRange(0, 100)
+        dlg_opacity_slider.setValue(self.cube_opacity_slider.value())
+        dlg_opacity_slider.setFixedHeight(ui_px(20))
+        dlg_opacity_slider.setToolTip('Fade the cube image (0% = background only, 100% = opaque cube)')
+        opacity_pct_lbl = QLabel(f'{self.cube_opacity_slider.value()}%')
+        opacity_pct_lbl.setMinimumWidth(ui_px(36))
+        dlg_opacity_slider.valueChanged.connect(
+            lambda v: [self.cube_opacity_slider.setValue(v), opacity_pct_lbl.setText(f'{v}%')])
+        opacity_row.addWidget(dlg_opacity_slider)
+        opacity_row.addWidget(opacity_pct_lbl)
+        layout.addLayout(opacity_row)
 
         # Manual registration nudge (shifts the overlay by whole cube pixels to
         # correct residual astrometric offsets between the cube WCS and the HST
@@ -3482,15 +3550,26 @@ class ViewerWindow(QMainWindow):
             except Exception as e:
                 status.setText(f'Error: {e}')
 
+        def _sync_from_main_slider(v):
+            dlg_opacity_slider.blockSignals(True)
+            dlg_opacity_slider.setValue(v)
+            dlg_opacity_slider.blockSignals(False)
+            opacity_pct_lbl.setText(f'{v}%')
+        self.cube_opacity_slider.valueChanged.connect(_sync_from_main_slider)
+        dialog.finished.connect(
+            lambda _res: self.cube_opacity_slider.valueChanged.disconnect(_sync_from_main_slider))
+
         i_btn.clicked.connect(lambda: _fetch(_hips_i, 'HST I-band'))
         cxo_btn.clicked.connect(lambda: _fetch(_hips_cxo, 'Chandra X-ray'))
         b_btn.clicked.connect(lambda: _fetch(_hips_b, 'HST B-band'))
-        clr_btn.clicked.connect(lambda: [self._clear_bkg_image(), dialog.accept()])
+        clr_btn.clicked.connect(lambda: [self._clear_bkg_image(), status.setText('Background cleared.')])
 
         close_btn = QPushButton('Close')
-        close_btn.clicked.connect(dialog.accept)
+        close_btn.clicked.connect(dialog.close)
         layout.addWidget(close_btn)
-        dialog.exec_()
+        self._bkg_dlg = dialog
+        dialog.show()
+        dialog.raise_()
 
     def _load_hips_background(self, hips_url, label, status_label, dialog):
         """Fetch a HiPS cutout matched to the cube WCS and display it behind the cube."""
@@ -3638,7 +3717,6 @@ class ViewerWindow(QMainWindow):
         self._bkg_data = bkg_data.astype(np.float64)
         self._bkg_label = label
         self._draw_bkg_overlay()
-        self.cube_opacity_slider.setVisible(True)
 
         if status_label:
             status_label.setText(f'✓  {label} loaded ({bkg_data.shape[1]}×{bkg_data.shape[0]} px)')
@@ -3746,6 +3824,8 @@ class ViewerWindow(QMainWindow):
             for img in self.ax.images:
                 img.set_alpha(1.0)
             self.canvas.draw_idle()
+        if hasattr(self, '_cube_opacity_lbl'):
+            self._cube_opacity_lbl.setVisible(False)
         self.cube_opacity_slider.setVisible(False)
         self.cube_opacity_slider.setValue(100)
 
@@ -4006,9 +4086,9 @@ class ViewerWindow(QMainWindow):
     def _init_placeholder_canvas(self):
         """Draw the HyperCube logo centred on a dark canvas before a FITS file is loaded."""
         fig = self.canvas.figure
-        fig.patch.set_facecolor('#2b2b2b')
+        fig.patch.set_facecolor('#14171f')
         ax = fig.add_subplot(111)
-        ax.set_facecolor('#2b2b2b')
+        ax.set_facecolor('#14171f')
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_xlim(0, 1)
@@ -4030,7 +4110,8 @@ class ViewerWindow(QMainWindow):
                     fontsize=ui_fs(28), fontweight='bold', color='#d7801a',
                     fontfamily='monospace')
 
-        ax.text(0.5, 0.1, 'Open a FITS file to begin',
+        _open_sc = '⌘O' if sys.platform == 'darwin' else 'Ctrl+O'
+        ax.text(0.5, 0.1, f'Drop a FITS file here or press {_open_sc}  (File → Open FITS Cube…)',
                 transform=ax.transAxes, ha='center', va='center',
                 fontsize=ui_fs(11), color='#888888')
 
@@ -4050,14 +4131,24 @@ class ViewerWindow(QMainWindow):
         if getattr(self, '_bc_drag_active', False):
             return  # Suppress spaxel update during brightness/contrast drag
         
+        if not event.inaxes:
+            # Leaving the image re-arms the hover, so coming back to the same
+            # spaxel redraws it (e.g. after a refit while the cursor was away).
+            self._last_hover_xy = None
         if (event.inaxes) and (self.is_1d_spectrum == False):
             # Round to nearest integer spaxel centre in display coords.
             _xd = int(np.floor(event.xdata + 0.5))
             _yd = int(np.floor(event.ydata + 0.5))
             # Map display coords back to original data coords (undo rotate/flip)
             x, y = self._cube_transform_coords(_xd, _yd)
+            # Motion events arrive many times per spaxel; everything below
+            # depends only on (x, y), so redrawing for the same spaxel is waste.
+            if ((x, y) == getattr(self, '_last_hover_xy', None)
+                    and self.current_spaxel == (x, y)):
+                return
+            self._last_hover_xy = (x, y)
             self.cursor_pos = (x, y)
-            
+
             if self.fits_data is not None:
                 self.current_spaxel = (x, y)
                 spectrum = self.get_spectrum_at_spaxel(x, y)
@@ -4287,21 +4378,38 @@ class ViewerWindow(QMainWindow):
     
 
     def press_scaleflux_button(self):
-        text_box = QLineEdit()
-        text_box.setText(str(self.fluxscalefactor))  # Set the initial value from the dataframe
-        text_box.show()
-        text_box.returnPressed.connect(lambda: self.scale_flux(text_box))
-        
-    def press_scaleWL_button(self):
-        text_box = QLineEdit()
-        text_box.setText(str(self.WLscalefactor))  # Set the initial value from the dataframe
-        text_box.show()
-        text_box.returnPressed.connect(lambda: self.scale_WL(text_box))
+        if FITS_DATA is None:
+            QMessageBox.information(self, 'Flux Scale Factor', 'Open a FITS file first.')
+            return
+        cur = _safe_float(self.fluxscalefactor)
+        val, ok = QInputDialog.getDouble(
+            self, 'Flux Scale Factor',
+            'Multiply cube flux (and measurement errors) by factor:',
+            float(cur) if np.isfinite(cur) and cur != 0 else 1.0,
+            1e-30, 1e30, 6)
+        if ok and val != 0:
+            tb = QLineEdit(str(val))
+            self.scale_flux(tb)
 
-    def scale_flux(self,text_box):
+    def press_scaleWL_button(self):
+        if FITS_DATA is None:
+            QMessageBox.information(self, 'Wavelength Scale Factor', 'Open a FITS file first.')
+            return
+        cur = _safe_float(self.WLscalefactor)
+        val, ok = QInputDialog.getDouble(
+            self, 'Wavelength Scale Factor',
+            'Multiply wavelength axis by factor (e.g. 10 for nm → Å):',
+            float(cur) if np.isfinite(cur) and cur != 0 else 1.0,
+            1e-12, 1e12, 6)
+        if ok and val != 0:
+            tb = QLineEdit(str(val))
+            self.scale_WL(tb)
+
+    def scale_flux(self, text_box):
         global FITS_DATA, ERROR_CUBE
         self.fluxscalefactor = text_box.text()
-        FITS_DATA = FITS_DATA*np.float64(self.fluxscalefactor)
+        FITS_DATA = FITS_DATA * np.float64(self.fluxscalefactor)
+        self.fits_data = FITS_DATA
         # S/N is invariant under a uniform flux scale (signal and noise scale
         # together), but the cached map belongs to the old array — drop it
         # rather than reason about which rescalings happen to be harmless.
@@ -4309,15 +4417,25 @@ class ViewerWindow(QMainWindow):
         # The measurement errors are in the same units as the flux, so they
         # follow the same rescaling.
         if ERROR_CUBE is not None:
-            ERROR_CUBE = ERROR_CUBE*np.float64(self.fluxscalefactor)
+            ERROR_CUBE = ERROR_CUBE * np.float64(self.fluxscalefactor)
         text_box.hide()
-        
-    def scale_WL(self,text_box):
+
+    def scale_WL(self, text_box):
         global wavelengths
         self.WLscalefactor = text_box.text()
-        wavelengths = wavelengths*np.float64(self.WLscalefactor)
+        wavelengths = wavelengths * np.float64(self.WLscalefactor)
         invalidate_snr_cache('wavelength axis rescaled')
         text_box.hide()
+
+    def _set_data_loaded_actions_enabled(self, enabled=True):
+        """Enable menu and toolbar actions that require a loaded FITS file."""
+        self._data_loaded = bool(enabled)
+        for act in getattr(self, '_xform_actions', []):
+            act.setEnabled(bool(enabled) and not getattr(self, 'is_1d_spectrum', False))
+        for attr in ('_act_wl_scale', '_act_flux_scale', '_act_meas_errors', '_act_selfsky'):
+            act = getattr(self, attr, None)
+            if act is not None:
+                act.setEnabled(bool(enabled))
 
     def open_fits_file(self):
         """Opens a FITS file and stores header & data, handling 1D spectra, 3D cubes, and bintables"""
@@ -4577,8 +4695,7 @@ class ViewerWindow(QMainWindow):
                 # Extract observation info (skipped on session restore — the
                 # session supplies df_obs and we don't want the NED popup).
                 if for_session:
-                    self.WLscalefactor_button.setEnabled(True)
-                    self.fluxscalefactor_button.setEnabled(True)
+                    self._set_data_loaded_actions_enabled(True)
                     if hasattr(self, 'bkg_image_btn'):
                         self.bkg_image_btn.setEnabled(True)
                 else:
@@ -5022,7 +5139,6 @@ class ViewerWindow(QMainWindow):
             self._bkg_dy         = bkg.get('dy', 0)
             if hasattr(self, 'cube_opacity_slider'):
                 self.cube_opacity_slider.setValue(int(bkg.get('opacity', 100)))
-                self.cube_opacity_slider.setVisible(True)
             self._draw_bkg_overlay()
 
         # 6) Restore the exact viewport last (after all redraws).
@@ -5310,9 +5426,9 @@ class ViewerWindow(QMainWindow):
 
         df_obs.loc[0] = [source_name, source_redshift, resolving_power]
         print("FITS file loaded successfully!")
-        # Enable data-dependent toolbar buttons now that a file is loaded
-        self.WLscalefactor_button.setEnabled(True)
-        self.fluxscalefactor_button.setEnabled(True)
+        self._set_data_loaded_actions_enabled(True)
+        if self.fit_params_window is not None:
+            self.fit_params_window.sync_obs_buttons()
         for b in getattr(self, '_xform_buttons', []):
             b.setEnabled(True)
         self._sb_file.setText(os.path.basename(getattr(self, 'fits_path', '') or ''))
@@ -5545,115 +5661,369 @@ class ViewerWindow(QMainWindow):
                 if line.get_label() != "_child0":
                     line.remove()
             self.gaussian_component_lines.clear()
-            self.spectrum_canvas.draw()
+            self.spectrum_canvas.draw_idle()
 
-        print(f"update_buttons: spaxel ({x},{y}), df_fit rows={len(df_fit)}, on_init={on_init_spaxel}")
         for region_ID in df_cont['region_ID'].astype(int).unique():
             show_init = on_init_spaxel  # redraw init curves when back on home spaxel
             self.rebuild_plot(region_ID, from_file=False,
                               show_init=show_init, show_fit=(not show_init), x=x, y=y)
-        # Keep the stellar V/σ map button faces in sync with the hovered spaxel.
+        # Keep the stellar V/σ map button faces and residuals in sync with the hovered spaxel.
         if self.fit_params_window is not None:
             try:
                 self.fit_params_window._refresh_stellar_map_buttons()
             except Exception:
                 pass
+        self._update_residual_panel()
+        self._refresh_spectrum_hud()
 
     def get_spaxel_number(self, x, y):
         """Get the spaxel number for the given pixel coordinates."""
-        # Example: convert (x, y) to a spaxel index (could be linear index or 2D)
-        return y #* self.image_width + x  # Example of converting to a 1D spaxel number
+        return y
 
+    def _spaxel_error_spectrum(self):
+        """Return 1σ measurement error array for current_spaxel if available, else None."""
+        if ERROR_CUBE is None or wavelengths is None:
+            return None
+        try:
+            if self.is_1d_spectrum and ERROR_CUBE.ndim == 1 and len(ERROR_CUBE) == len(wavelengths):
+                return np.asarray(ERROR_CUBE, dtype=float)
+            if self.current_spaxel is not None and ERROR_CUBE.ndim == 3:
+                cx, cy = int(self.current_spaxel[0]), int(self.current_spaxel[1])
+                if 0 <= cy < ERROR_CUBE.shape[1] and 0 <= cx < ERROR_CUBE.shape[2]:
+                    arr = np.asarray(ERROR_CUBE[:, cy, cx], dtype=float)
+                    if len(arr) == len(wavelengths):
+                        return arr
+        except Exception:
+            pass
+        return None
 
+    def _apply_spectrum_layout(self):
+        """Adjust subplot positions depending on whether the residual strip is visible."""
+        if not hasattr(self, 'spectrum_fig'):
+            return
+        show_res = bool(getattr(self, '_show_residuals', True)) and self.resid_ax is not None
+        if show_res:
+            self.resid_ax.set_visible(True)
+            self.spectrum_ax.set_position([0.09, 0.29, 0.88, 0.67])
+            self.resid_ax.set_position([0.09, 0.11, 0.88, 0.16])
+            self.spectrum_ax.tick_params(labelbottom=False)
+            self.spectrum_ax.set_xlabel("")
+            self.resid_ax.set_xlabel("Wavelength [Å]")
+        else:
+            if self.resid_ax is not None:
+                self.resid_ax.set_visible(False)
+            self.spectrum_ax.set_position([0.09, 0.12, 0.88, 0.84])
+            self.spectrum_ax.tick_params(labelbottom=True)
+            self.spectrum_ax.set_xlabel("Wavelength [Å]")
 
+    def set_residuals_visible(self, on):
+        """Show or hide the Data − Model residual strip beneath the 1D spectrum."""
+        self._show_residuals = bool(on)
+        if getattr(self, 'resid_toggle_btn', None) is not None:
+            self.resid_toggle_btn.blockSignals(True)
+            self.resid_toggle_btn.setChecked(self._show_residuals)
+            self.resid_toggle_btn.blockSignals(False)
+        act = getattr(self, '_act_show_residuals', None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(self._show_residuals)
+            act.blockSignals(False)
+        self._apply_spectrum_layout()
+        if hasattr(self, 'spectrum_canvas'):
+            self._update_residual_panel()
+            self.spectrum_canvas.draw_idle()
+
+    def _update_residual_panel(self):
+        """Update the Data − Model residual curve and ±1σ envelope inside active regions."""
+        if getattr(self, 'resid_ax', None) is None or not getattr(self, '_show_residuals', True):
+            return
+        if wavelengths is None or not hasattr(self, 'spectrum_line'):
+            return
+        y_data = np.asarray(self.spectrum_line.get_ydata(), dtype=float)
+        if y_data.size != len(wavelengths):
+            return
+
+        resid = np.full_like(y_data, np.nan, dtype=float)
+        if isinstance(df_cont, pd.DataFrame) and 'lineactor' in df_cont.columns and len(df_cont) > 0:
+            for _, crow in df_cont.iterrows():
+                actor = crow.get('lineactor', None)
+                if actor is None or not hasattr(actor, 'get_xdata'):
+                    continue
+                mx = np.asarray(actor.get_xdata(), dtype=float)
+                my = np.asarray(actor.get_ydata(), dtype=float)
+                if mx.size < 2 or actor not in self.spectrum_ax.lines:
+                    continue
+                x_lo, x_hi = float(np.nanmin(mx)), float(np.nanmax(mx))
+                wmask = (wavelengths >= x_lo) & (wavelengths <= x_hi)
+                if np.any(wmask):
+                    order = np.argsort(mx)
+                    interp_y = np.interp(wavelengths[wmask], mx[order], my[order])
+                    resid[wmask] = y_data[wmask] - interp_y
+
+        self.resid_line.set_data(wavelengths, resid)
+
+        # Update ±1σ measurement-error band on resid_ax
+        if getattr(self, '_resid_err_band', None) is not None:
+            try:
+                self._resid_err_band.remove()
+            except Exception:
+                pass
+            self._resid_err_band = None
+
+        err = self._spaxel_error_spectrum()
+        if err is not None:
+            e_clean = np.where(np.isfinite(err) & (err > 0), err, np.nan)
+            if np.any(np.isfinite(e_clean)):
+                self._resid_err_band = self.resid_ax.fill_between(
+                    wavelengths, -e_clean, e_clean,
+                    color='#64748b', alpha=0.20, step='mid', linewidth=0, zorder=1)
+
+        # Auto-scale residual y-limits symmetrically around 0 within current xlim
+        xlim = self.spectrum_ax.get_xlim()
+        vis = (wavelengths >= xlim[0]) & (wavelengths <= xlim[1]) & np.isfinite(resid)
+        if np.any(vis):
+            span = float(np.nanpercentile(np.abs(resid[vis]), 98))
+            if err is not None:
+                evis = err[(wavelengths >= xlim[0]) & (wavelengths <= xlim[1])]
+                evis = evis[np.isfinite(evis) & (evis > 0)]
+                if evis.size:
+                    span = max(span, float(np.nanmedian(evis)) * 2.5)
+            span = span if (np.isfinite(span) and span > 0) else 1.0
+            self.resid_ax.set_ylim(-span * 1.25, span * 1.25)
+        elif err is not None:
+            evis = err[np.isfinite(err) & (err > 0)]
+            s = float(np.nanmedian(evis)) * 3.0 if evis.size else 1.0
+            self.resid_ax.set_ylim(-s, s)
+
+    def _refresh_spectrum_hud(self):
+        """Update the Spectrum HUD header (spaxel coords, lock badge, rχ²_w, active tool pill)."""
+        if getattr(self, 'spec_title_lbl', None) is None:
+            return
+        parts = []
+        if self.is_1d_spectrum:
+            parts.append("1D Spectrum")
+        elif self.current_spaxel is not None:
+            cx, cy = int(self.current_spaxel[0]), int(self.current_spaxel[1])
+            parts.append(f"Spaxel ({cx}, {cy})")
+            if self._edit_spaxel == (cx, cy):
+                parts.append("✎ Editing")
+            elif self.locked:
+                parts.append("🔒 Locked")
+            if isinstance(df_fit, pd.DataFrame) and len(df_fit) > 0 and 'spaxel_x' in df_fit.columns:
+                frows = df_fit[(df_fit['spaxel_x'] == cx) & (df_fit['spaxel_y'] == cy)]
+                if len(frows) > 0:
+                    rcw = _safe_float(frows.iloc[0].get('rchisq_w', frows.iloc[0].get('rchisq', np.nan)))
+                    if np.isfinite(rcw):
+                        parts.append(f"rχ²_w = {rcw:.2f}")
+        else:
+            parts.append("Spectrum")
+        self.spec_title_lbl.setText("  ·  ".join(parts))
+
+        # Sync interactive tool pills
+        pills = getattr(self, '_tool_pills', {})
+        active_map = {
+            'D': bool(getattr(self, 'drawing_line', False)),
+            'S': bool(getattr(self, '_spline_drawing', False)),
+            'P': bool(getattr(self, '_poly_drawing', False)),
+            'G': bool(getattr(self, 'gaussian_active', False)),
+            'C': bool(getattr(self, '_chanmap_active', False) or getattr(self, '_chanmap_locked', False)),
+        }
+        for k, btn in pills.items():
+            btn.blockSignals(True)
+            btn.setChecked(active_map.get(k, False))
+            btn.blockSignals(False)
+
+        # Sync lock button on Cube HUD
+        lbtn = getattr(self, 'lock_hud_btn', None)
+        if lbtn is not None:
+            lbtn.blockSignals(True)
+            lbtn.setChecked(bool(self.locked))
+            if self.current_spaxel is not None and self.locked:
+                lbtn.setText(f"🔒 ({int(self.current_spaxel[0])},{int(self.current_spaxel[1])})")
+            elif self.locked:
+                lbtn.setText("🔒 Locked")
+            else:
+                lbtn.setText("Hover [L]")
+            lbtn.blockSignals(False)
+
+    def _refresh_cube_hud(self):
+        """Sync the Cube HUD map-switcher label, reset button, and Self-Sky badge."""
+        mbtn = getattr(self, 'map_switcher_btn', None)
+        rbtn = getattr(self, 'map_reset_btn', None)
+        if mbtn is not None:
+            is_wl = bool(getattr(self, '_last_from_fits', True)) or FITS_DATA is None
+            lbl = getattr(self, '_cbar_label', '') or ''
+            if is_wl or lbl.startswith('flux ['):
+                mbtn.setText("Map: White Light ▾")
+                if rbtn is not None:
+                    rbtn.hide()
+            else:
+                mbtn.setText(f"Map: {lbl} ▾")
+                if rbtn is not None:
+                    rbtn.show()
+        ss_lbl = getattr(self, 'selfsky_badge_lbl', None)
+        if ss_lbl is not None:
+            ss_lbl.setVisible(bool(selfsky_active() or SELFSKY_IN_FILE is not None))
+        self._refresh_spectrum_hud()
+
+    def _show_map_switcher_menu(self):
+        """Popup menu on the Cube HUD Map Switcher pill for 1-click map switching."""
+        menu = QMenu(self)
+        wl = menu.addAction("White-Light Cube Image")
+        wl.setEnabled(FITS_DATA is not None)
+        wl.triggered.connect(self._show_white_light_image)
+        fp = self.fit_params_window
+        if fp is not None:
+            menu.addSeparator()
+            qa_sub = menu.addMenu("Quality Maps")
+            for _qlabel, _qcol, _qcmap, _qcenter in fp.QUALITY_MAPS:
+                qa = qa_sub.addAction(_qlabel)
+                qa.triggered.connect(
+                    lambda _c=False, c=_qcol, m=_qcmap, z=_qcenter, lb=_qlabel:
+                    fp.show_quality_map(c, cmap=m, center_zero=z, label=lb))
+            has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
+            if has_fit and isinstance(df, pd.DataFrame) and len(df) > 0:
+                menu.addSeparator()
+                for _, lrow in df.iterrows():
+                    try:
+                        lid = int(np.int64(lrow['Line_ID']))
+                        rid = int(np.int64(lrow['region_ID']))
+                        lname = str(lrow['Line_Name'])
+                    except Exception:
+                        continue
+                    lsub = menu.addMenu(f"{lname}  (R{rid + 1})")
+                    for _plbl, _pkey in (('Amplitude', 'Amp_fit'),
+                                         ('Centroid [Å]', 'Centroid_fit'),
+                                         ('Velocity [km/s]', 'v_fit'),
+                                         ('Dispersion σ [km/s]', 'Sigma_fit')):
+                        pa = lsub.addAction(_plbl)
+                        pa.triggered.connect(
+                            lambda _c=False, r=rid, k=f"{lid}~{_pkey}":
+                            fp.on_fit_button_click(r, k))
+            if isinstance(df_stellar, pd.DataFrame) and len(df_stellar) > 0 and 'cont_type' in df_cont.columns:
+                sregs = df_cont[df_cont['cont_type'] == 'stellar']
+                if len(sregs) > 0:
+                    menu.addSeparator()
+                    for _, srow in sregs.iterrows():
+                        srid = int(np.int64(srow['region_ID']))
+                        sname = str(srow.get('Continuum Name', f'R{srid + 1}'))
+                        va = menu.addAction(f"Stellar V — {sname}")
+                        va.triggered.connect(lambda _c=False, r=srid: fp._stellar_map('stellar_V', r))
+                        sa = menu.addAction(f"Stellar σ — {sname}")
+                        sa.triggered.connect(lambda _c=False, r=srid: fp._stellar_map('stellar_sigma', r))
+        menu.exec_(self.map_switcher_btn.mapToGlobal(self.map_switcher_btn.rect().bottomLeft()))
+
+    def _on_tool_pill_clicked(self, key_code, tip_text):
+        """Surface on-spectrum guidance when a tool pill is clicked (or cancel active draw)."""
+        if key_code == 'S' and getattr(self, '_spline_drawing', False):
+            self._spline_finalize()
+        elif key_code == 'P' and getattr(self, '_poly_drawing', False):
+            self._poly_cancel()
+        elif key_code == 'D' and getattr(self, 'drawing_line', False):
+            self.drawing_line = False
+            self._clear_spectrum_hint()
+        else:
+            if getattr(self, 'spectrum_ax', None) is not None:
+                self._set_spectrum_hint(tip_text)
+        self.setFocus()
+        self._refresh_spectrum_hud()
 
     def update_spectrum_panel(self, spectrum):
-        """Efficiently update the right panel to show the 1D spectrum."""
+        """Efficiently update the right panel to show the 1D spectrum, ±1σ band, and residuals."""
         if spectrum is not None:
             if not hasattr(self, 'spectrum_fig'):
-                # Initialize the spectrum figure and canvas
                 self.spectrum_fig = plt.Figure(figsize=(5, 4))
                 self.spectrum_canvas = FigureCanvas(self.spectrum_fig)
-                self.spectrum_ax = self.spectrum_fig.add_subplot(111)
-                
-                # Create the spectrum line (step plot)
-                self.spectrum_line, = self.spectrum_ax.step([], [], lw=0.5, color='w')
-                
-                # Apply the updated QSS styling
-                apply_mpl_qss_style(self.spectrum_fig, self.spectrum_ax, self.spectrum_line)
-                
-                # Set axis labels and title
-                self.spectrum_ax.set_title("1D Spectrum at Cursor Position")
-                self.spectrum_ax.set_xlabel("Wavelength")
+                self.spectrum_ax = self.spectrum_fig.add_subplot(211)
+                self.resid_ax = self.spectrum_fig.add_subplot(212, sharex=self.spectrum_ax)
+
+                # _child0 MUST remain the first line on spectrum_ax so model-clear loops preserve it
+                self.spectrum_line, = self.spectrum_ax.step([], [], lw=0.85, color='#f1f5f9', where='mid')
+
+                apply_mpl_qss_style(self.spectrum_fig, self.spectrum_ax, self.spectrum_line, adjust_margins=False)
+                apply_mpl_qss_style(self.spectrum_fig, self.resid_ax, None, adjust_margins=False)
+
                 self.spectrum_ax.set_ylabel("Flux")
-                
+                self.resid_ax.axhline(0.0, color='#475569', lw=0.8, ls='--', zorder=1)
+                self.resid_line, = self.resid_ax.step([], [], lw=0.8, color='#38bdf8', where='mid', zorder=3)
+                self.resid_ax.set_ylabel("ΔF")
+                self._apply_spectrum_layout()
+
                 # Mouse event connections
                 self.spectrum_canvas.mpl_connect('button_press_event', self.on_mouse_press)
                 self.spectrum_canvas.mpl_connect('motion_notify_event', self.on_mouse_drag)
                 self.spectrum_canvas.mpl_connect('button_release_event', self.on_mouse_release)
                 self.spectrum_canvas.mpl_connect("button_press_event", self.show_context_menu)
                 self.spectrum_canvas.mpl_connect('motion_notify_event', self.on_spectrum_mouse_move)
-                
-                # Ensure canvas reflects the QSS style (PyQt5-level styling)
-                self.spectrum_canvas.setStyleSheet("background-color: #2E3440; border: none;")
-                
-                # Wavelength/flux overlay (top-right corner, mirrors the cube RA/Dec overlay)
+
+                self.spectrum_canvas.setStyleSheet("background-color: #181b22; border: none;")
+
                 self.spectrum_info_text = self.spectrum_ax.text(
-                    0.01, 0.99, '',
+                    0.01, 0.98, '',
                     transform=self.spectrum_ax.transAxes,
                     verticalalignment='top', horizontalalignment='left',
-                    fontsize=ui_fs(8), color='white',
-                    bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.5, edgecolor='none')
+                    fontsize=ui_fs(8), color='#e2e8f0',
+                    bbox=dict(boxstyle='round,pad=0.3', facecolor='#0f1218', alpha=0.72, edgecolor='#2b3242')
                 )
 
-                # Reveal the spectrum toolbar now that we have a spectrum
-                self.spec_bar_widget.show()
-                # Add the Matplotlib canvas to the layout
                 layout = self.right_panel.layout()
-                layout.addWidget(self.spectrum_canvas)
+                layout.addWidget(self.spectrum_canvas, 1)
 
-                # Horizontal pan scrollbar below the spectrum
+                # Thin horizontal pan scrollbar below the spectrum
                 self.spec_hbar = QScrollBar(Qt.Horizontal)
                 self.spec_hbar.setRange(0, 1000)
                 self.spec_hbar.setValue(500)
                 self.spec_hbar.setSingleStep(10)
                 self.spec_hbar.setPageStep(100)
-                self.spec_hbar.setFixedHeight(ui_px(14))
-                self.spec_hbar.setStyleSheet(
-                    "QScrollBar:horizontal { height: 14px; }"
-                    "QScrollBar::handle:horizontal { min-width: 30px; }"
-                )
+                self.spec_hbar.setFixedHeight(ui_px(8))
+                self.spec_hbar.hide()
                 self.spec_hbar.valueChanged.connect(self._spectrum_hbar_pan)
                 layout.addWidget(self.spec_hbar)
 
-            # Update the data instead of recreating the plot
+            # Update raw spectrum step curve
             self.spectrum_line.set_xdata(wavelengths)
             self.spectrum_line.set_ydata(spectrum)
 
+            # Update ±1σ measurement-error band around the raw spectrum
+            if getattr(self, '_spec_err_band', None) is not None:
+                try:
+                    self._spec_err_band.remove()
+                except Exception:
+                    pass
+                self._spec_err_band = None
+            err = self._spaxel_error_spectrum()
+            if err is not None:
+                s_arr = np.asarray(spectrum, dtype=float)
+                ok_e = np.isfinite(s_arr) & np.isfinite(err) & (err > 0)
+                if np.any(ok_e):
+                    lo_e = np.where(ok_e, s_arr - err, np.nan)
+                    hi_e = np.where(ok_e, s_arr + err, np.nan)
+                    self._spec_err_band = self.spectrum_ax.fill_between(
+                        wavelengths, lo_e, hi_e,
+                        color='#38bdf8', alpha=0.14, step='mid', linewidth=0, zorder=0.5)
+
             if not self.zoom_active:
-                # Default full range
                 self.spectrum_ax.set_xlim(wavelengths.min(), wavelengths.max())
                 self._spec_wav_min = float(wavelengths.min())
                 self._spec_wav_max = float(wavelengths.max())
                 self._spectrum_update_hbar()
                 y_min, y_max = np.nanmin(spectrum), np.nanmax(spectrum)
             else:
-                # Get the zoomed x-axis range
                 xlim_min, xlim_max = self.spectrum_ax.get_xlim()
-    
-                # Select only the part of the spectrum within the zoomed range
                 mask = (wavelengths >= xlim_min) & (wavelengths <= xlim_max)
-                if np.any(mask):  # Ensure there are valid values in range
+                if np.any(mask):
                     y_min, y_max = np.nanmin(spectrum[mask]), np.nanmax(spectrum[mask])
-                else:  # If no valid data, use default
+                else:
                     y_min, y_max = np.nanmin(spectrum), np.nanmax(spectrum)
-    
-            # Apply 10% padding to the y-limits
+
             padding = self.zoom_pad * (y_max - y_min)
             self.spectrum_ax.set_ylim(y_min - padding/2, y_max + padding)
 
-            # Refresh the figure
-            self.spectrum_canvas.draw()
+            self._update_residual_panel()
+            self._refresh_spectrum_hud()
+            # Deferred: on hover, update_buttons/rebuild_plot change this figure
+            # again in the same event, and one coalesced render replaces three.
+            self.spectrum_canvas.draw_idle()
 
     @staticmethod
     def _span_x_extent(span):
@@ -5711,11 +6081,13 @@ class ViewerWindow(QMainWindow):
         global wavelengths
         if self._chanmap_span is None or wavelengths is None:
             self.chanmap_centre_btn.setText("Pixel: —")
+            self.spec_bar_widget.hide()
             return
         wav0, wav1 = self._span_x_extent(self._chanmap_span)
         wav_centre = (wav0 + wav1) / 2
         pix = np.argmin(np.abs(wavelengths - wav_centre))
         self.chanmap_centre_btn.setText(f"Pixel: {pix}")
+        self.spec_bar_widget.show()
 
     def _chanmap_shift(self, delta_pix):
         """Shift the locked channel map selection by delta_pix pixels."""
@@ -5827,6 +6199,7 @@ class ViewerWindow(QMainWindow):
                             except ValueError: pass
                         _sm.update({'span': None, 'locked': False, 'active': False, 'start': None})
                     self.chanmap_centre_btn.setText("Pixel: —")
+                    self.spec_bar_widget.hide()
                     self.spectrum_canvas.draw_idle()
                     self.draw_image(FITS_DATA, self._last_cmap, self._last_scale, from_fits=True)
                 else:
@@ -5890,37 +6263,29 @@ class ViewerWindow(QMainWindow):
             result = line_map
             print(f"Channel map: {n_line} channels [{wav0:.2f} – {wav1:.2f}]")
 
+        self._cbar_label = f'Channel [{wav0:.1f}–{wav1:.1f} Å]'
         self.draw_image(result, cmap, scale)
+
+    def _toggle_spaxel_lock(self):
+        """Toggle spaxel lock (L key or Cube HUD button) and sync per-spaxel model."""
+        self.locked = not self.locked
+        print(f"Lock {'enabled' if self.locked else 'disabled'}")
+        if hasattr(self, 'red_rect'):
+            self.red_rect.set_edgecolor('#ef4444' if self.locked else '#f59e0b')
+            self.canvas.draw_idle()
+        if self.locked and self.current_spaxel is not None:
+            self._load_spaxel_model(int(self.current_spaxel[0]),
+                                    int(self.current_spaxel[1]))
+        elif not self.locked and self._edit_spaxel is None:
+            self._reset_to_base_model()
+        self._refresh_spectrum_hud()
 
     def keyPressEvent(self, event):
         key = event.text().lower()
 
         global df_cont, df
-        """Handle key press events for locking and drawing a line."""
-        # In single-spaxel edit mode (schema locked), the drawing keys
-        # d/s/p/g REPLACE an existing region's continuum or RE-SPECIFY an
-        # existing line in place — they never append regions/lines. The commit
-        # paths (Key_D block, _spline_finalize, _poly_finalize, save_gaussian)
-        # branch on self._edit_spaxel to do this.
-
         if event.key() == Qt.Key_L:
-            # Toggle the locking state
-            self.locked = not self.locked
-            print(f"Lock {'enabled' if self.locked else 'disabled'}")
-            # Red when locked, orange when free
-            if hasattr(self, 'red_rect'):
-                self.red_rect.set_edgecolor('#cc2222' if self.locked else '#d7801a')
-                self.canvas.draw_idle()
-            # On lock, load this spaxel's per-spaxel model into the panel so the
-            # continuum type/values and line guesses reflect THIS spaxel.
-            if self.locked and self.current_spaxel is not None:
-                self._load_spaxel_model(int(self.current_spaxel[0]),
-                                        int(self.current_spaxel[1]))
-            elif not self.locked and self._edit_spaxel is None:
-                # On unlock, revert the active model + panel to the base template
-                # so hovering doesn't keep showing the last-locked spaxel's
-                # continuum type (e.g. a stale 'spline').
-                self._reset_to_base_model()
+            self._toggle_spaxel_lock()
 
         if event.key() == Qt.Key_F:
             print(df)
@@ -6418,6 +6783,50 @@ class ViewerWindow(QMainWindow):
         self._edited_overlay_on = not getattr(self, '_edited_overlay_on', False)
         self._draw_edited_overlay()
 
+    def _draw_prior_overlay(self, redraw=True):
+        """Green shading on spaxels where the CiK prior acted (`cik_applied`), with
+        opacity ∝ λ_eff/λ: full where the context was familiar, fainter where the
+        out-of-distribution taper weakened it. Skipped spaxels stay clear. One RGBA
+        image layer rather than a Rectangle per spaxel (real fits mark ~10⁴ spaxels)."""
+        global df_fit
+        if getattr(self, '_prior_overlay_artist', None) is not None:
+            try: self._prior_overlay_artist.remove()
+            except Exception: pass
+        self._prior_overlay_artist = None
+        ax = getattr(self, 'ax', None)
+        if (getattr(self, '_prior_overlay_on', False) and ax is not None
+                and isinstance(df_fit, pd.DataFrame) and 'cik_applied' in df_fit.columns
+                and FITS_DATA is not None):
+            ny, nx = int(FITS_DATA.shape[-2]), int(FITS_DATA.shape[-1])
+            rgba = np.zeros((ny, nx, 4))
+            rgba[..., 1] = 0.85                      # green
+            on = df_fit[df_fit['cik_applied'] == True]
+            if len(on):
+                xs = pd.to_numeric(on['spaxel_x'], errors='coerce').astype(int).to_numpy()
+                ys = pd.to_numeric(on['spaxel_y'], errors='coerce').astype(int).to_numpy()
+                lam = pd.to_numeric(on.get('cik_lambda'), errors='coerce').to_numpy(float)
+                req = (pd.to_numeric(on['cik_lambda_requested'], errors='coerce').to_numpy(float)
+                       if 'cik_lambda_requested' in on.columns else lam)
+                frac = np.clip(np.divide(lam, req, out=np.ones_like(lam), where=req > 0), 0, 1)
+                ok = (xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny)
+                rgba[ys[ok], xs[ok], 3] = 0.15 + 0.25*np.nan_to_num(frac[ok], nan=1.0)
+                xl, yl = ax.get_xlim(), ax.get_ylim()
+                self._prior_overlay_artist = ax.imshow(
+                    rgba, origin='lower', extent=(-0.5, nx - 0.5, -0.5, ny - 0.5),
+                    interpolation='nearest', zorder=6, aspect=ax.get_aspect())
+                ax.set_xlim(xl); ax.set_ylim(yl)
+        if redraw and getattr(self, 'canvas', None) is not None:
+            self.canvas.draw_idle()
+
+    def toggle_prior_overlay(self):
+        """Toggle the green overlay marking spaxels fitted with the CiK prior."""
+        global df_fit
+        self._prior_overlay_on = not getattr(self, '_prior_overlay_on', False)
+        if (self._prior_overlay_on and (not isinstance(df_fit, pd.DataFrame)
+                                        or 'cik_applied' not in df_fit.columns)):
+            print('Prior-on overlay: no CiK-prior fit loaded (no cik_applied column).')
+        self._draw_prior_overlay()
+
     # ── Stage B: graphical in-place editing in single-spaxel edit mode ────────
 
     def _region_id_at(self, x):
@@ -6759,7 +7168,8 @@ class ViewerWindow(QMainWindow):
 
         # Update the existing line object for the summed model
         self.active_line.set_data(x_vals, y_new)
-    
+        self._update_residual_panel()
+
         # Redraw dynamically
         self.spectrum_ax.figure.canvas.draw_idle()
 
@@ -7128,7 +7538,8 @@ class ViewerWindow(QMainWindow):
                                 txt = "—"
                             fp.buttons_dict[key].setText(txt)
 
-        # Redraw dynamically
+        self._update_residual_panel()
+        self._refresh_spectrum_hud()
         self.spectrum_ax.figure.canvas.draw_idle()
         
         
@@ -7288,9 +7699,9 @@ class ViewerWindow(QMainWindow):
             _lbl = getattr(self, '_cbar_label', None)
             if _lbl:
                 self.cbar.set_label(_lbl, fontsize=ui_fs(8))
-            _fg = '#D8DEE9'
+            _fg = '#94a3b8'
             self.cbar.ax.tick_params(labelsize=ui_fs(7), colors=_fg, which='both')
-            self.cbar.outline.set_edgecolor(_fg)
+            self.cbar.outline.set_edgecolor('#2b3242')
             if self.cbar.ax.yaxis.label is not None:
                 self.cbar.ax.yaxis.label.set_color(_fg)
         except Exception as e:
@@ -7347,6 +7758,16 @@ class ViewerWindow(QMainWindow):
         self._snr_contour = None
         self.draw_snr_contour(redraw=False)
 
+        # Per-spaxel overlays live on the axes too: re-apply them after the clear,
+        # so switching maps keeps them (the edited boxes used to vanish here).
+        self._edited_overlay_patches = []
+        self._prior_overlay_artist = None
+        if getattr(self, '_edited_overlay_on', False):
+            self._draw_edited_overlay()
+        if getattr(self, '_prior_overlay_on', False):
+            self._draw_prior_overlay(redraw=False)
+
+        self._refresh_cube_hud()
         self.canvas.draw()
 
 
@@ -7511,132 +7932,597 @@ class ViewerWindow(QMainWindow):
 
 
 
+    def _show_fit_dock(self):
+        """Ensure the Fit Parameters panel is initialized and visible in the right-column L-split."""
+        if self.fit_params_dock is None:
+            self._init_fit_params_dock()
+        if not self.fit_params_dock.isVisible():
+            self.fit_params_dock.show()
+            rh = max(400, self.right_splitter.height() or self.height())
+            self.right_splitter.setSizes([int(rh * 0.54), int(rh * 0.46)])
+            self.open_fit_params_button.setText("▲  Fit Parameters")
+
+    def _prompt_manual_stretch(self):
+        """Prompt for custom vmin/vmax clip limits and activate 'manual' stretch."""
+        if getattr(self, '_last_data', None) is None:
+            return
+        cur_lo = float(getattr(self, '_manual_vmin', 0.0))
+        cur_hi = float(getattr(self, '_manual_vmax', 1.0))
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Manual Stretch Limits')
+        form = QFormLayout(dlg)
+        lo_edit = QLineEdit(f'{cur_lo:.6g}')
+        hi_edit = QLineEdit(f'{cur_hi:.6g}')
+        form.addRow('Minimum (vmin):', lo_edit)
+        form.addRow('Maximum (vmax):', hi_edit)
+        brow = QHBoxLayout()
+        ok_b = QPushButton('Apply'); ok_b.setDefault(True)
+        cancel_b = QPushButton('Cancel')
+        brow.addWidget(ok_b); brow.addWidget(cancel_b)
+        form.addRow(brow)
+
+        def _apply():
+            try:
+                self._manual_vmin = float(lo_edit.text().strip())
+                self._manual_vmax = float(hi_edit.text().strip())
+            except ValueError:
+                return
+            self.stretch_combo.blockSignals(True)
+            self.stretch_combo.setCurrentText('manual')
+            self.stretch_combo.blockSignals(False)
+            self._cube_redraw_with_current_settings()
+            dlg.accept()
+
+        ok_b.clicked.connect(_apply)
+        lo_edit.returnPressed.connect(_apply)
+        hi_edit.returnPressed.connect(_apply)
+        cancel_b.clicked.connect(dlg.reject)
+        dlg.exec_()
+
+    def _attach_cube_display_submenus(self, parent_menu):
+        """Attach radio-synced Cube Zoom, Image Stretch, Image Scale, and Colormap
+        submenus to `parent_menu` (shared by the top View menu and cube right-click)."""
+        # 1) Cube Zoom
+        zoom_sub = parent_menu.addMenu("Cube Zoom")
+        zin = QAction("Zoom In", self); zin.setMenuRole(QAction.NoRole)
+        zin.triggered.connect(self._cube_zoom_in)
+        zout = QAction("Zoom Out", self); zout.setMenuRole(QAction.NoRole)
+        zout.triggered.connect(self._cube_zoom_out)
+        zoom_sub.addAction(zin)
+        zoom_sub.addAction(zout)
+        zoom_sub.addSeparator()
+        zoom_actions = {}
+        for idx in range(self.zoom_combo.count()):
+            lbl = self.zoom_combo.itemText(idx)
+            if lbl == "3.125%":
+                zoom_sub.addSeparator()
+            za = QAction(lbl, self)
+            za.setMenuRole(QAction.NoRole)
+            za.setCheckable(True)
+            za.triggered.connect(lambda _c=False, t=lbl: self.zoom_combo.setCurrentText(t))
+            zoom_sub.addAction(za)
+            zoom_actions[lbl] = za
+        zoom_sub.aboutToShow.connect(
+            lambda: [a.setChecked(k == self.zoom_combo.currentText()) for k, a in zoom_actions.items()])
+
+        # 2) Image Stretch
+        stretch_sub = parent_menu.addMenu("Image Stretch")
+        stretch_actions = {}
+        for idx in range(self.stretch_combo.count()):
+            lbl = self.stretch_combo.itemText(idx)
+            if lbl == "manual":
+                stretch_sub.addSeparator()
+                sa = QAction("Manual Limits (vmin, vmax)…", self)
+                sa.setMenuRole(QAction.NoRole)
+                sa.setCheckable(True)
+                sa.triggered.connect(lambda _c=False: self._prompt_manual_stretch())
+            else:
+                sa = QAction(lbl, self)
+                sa.setMenuRole(QAction.NoRole)
+                sa.setCheckable(True)
+                sa.triggered.connect(lambda _c=False, t=lbl: self.stretch_combo.setCurrentText(t))
+            stretch_sub.addAction(sa)
+            stretch_actions[lbl] = sa
+        stretch_sub.aboutToShow.connect(
+            lambda: [a.setChecked(k == self.stretch_combo.currentText()) for k, a in stretch_actions.items()])
+
+        # 3) Image Scale
+        scale_sub = parent_menu.addMenu("Image Scale")
+        scale_actions = {}
+        for idx in range(self.scale_combo.count()):
+            lbl = self.scale_combo.itemText(idx)
+            sca = QAction(lbl, self)
+            sca.setMenuRole(QAction.NoRole)
+            sca.setCheckable(True)
+            sca.triggered.connect(lambda _c=False, t=lbl: self.scale_combo.setCurrentText(t))
+            scale_sub.addAction(sca)
+            scale_actions[lbl] = sca
+        scale_sub.aboutToShow.connect(
+            lambda: [a.setChecked(k == self.scale_combo.currentText()) for k, a in scale_actions.items()])
+
+        # 4) Colormap
+        cmap_sub = parent_menu.addMenu("Colormap")
+        cmap_actions = {}
+        for idx in range(self.cube_cmap_combo.count()):
+            lbl = self.cube_cmap_combo.itemText(idx)
+            ca = QAction(lbl, self)
+            ca.setMenuRole(QAction.NoRole)
+            ca.setCheckable(True)
+            ca.triggered.connect(lambda _c=False, t=lbl: self.cube_cmap_combo.setCurrentText(t))
+            cmap_sub.addAction(ca)
+            cmap_actions[lbl] = ca
+        cmap_sub.aboutToShow.connect(
+            lambda: [a.setChecked(k == self.cube_cmap_combo.currentText()) for k, a in cmap_actions.items()])
+
+    def _on_cube_context_menu(self, event):
+        """Show cube display & overlay context menu on right-click in the cube canvas."""
+        if event.button != 3:
+            return
+        menu = QMenu(self)
+        self._attach_cube_display_submenus(menu)
+
+        is_cube = FITS_DATA is not None and not getattr(self, 'is_1d_spectrum', False)
+        orient_sub = menu.addMenu("Orientation & Axes")
+        for _lbl, _fn in (("Rotate 90° Clockwise",        lambda: self._cube_rotate(90)),
+                          ("Rotate 90° Counter-Clockwise", lambda: self._cube_rotate(-90)),
+                          ("Flip Horizontal",             lambda: self._cube_flip('h')),
+                          ("Flip Vertical",               lambda: self._cube_flip('v'))):
+            oa = orient_sub.addAction(_lbl)
+            oa.setEnabled(is_cube)
+            oa.triggered.connect(_fn)
+        orient_sub.addSeparator()
+        ra_act = orient_sub.addAction("Show RA/Dec Coordinates")
+        ra_act.setCheckable(True)
+        ra_act.setEnabled(is_cube)
+        ra_act.setChecked(getattr(self, '_cube_coords_mode', 'xy') == 'radec')
+        ra_act.triggered.connect(lambda _c=False: self._cube_toggle_coords())
+
+        menu.addSeparator()
+        fp = self.fit_params_window
+        if fp is not None:
+            qa_sub = menu.addMenu("Quality Maps")
+            for _qlabel, _qcol, _qcmap, _qcenter in fp.QUALITY_MAPS:
+                qa = qa_sub.addAction(_qlabel)
+                qa.triggered.connect(
+                    lambda _c=False, c=_qcol, m=_qcmap, z=_qcenter, lb=_qlabel:
+                    fp.show_quality_map(c, cmap=m, center_zero=z, label=lb))
+            wl_act = menu.addAction("Show White-Light Cube Image")
+            wl_act.setEnabled(FITS_DATA is not None)
+            wl_act.triggered.connect(self._show_white_light_image)
+            msk_act = menu.addAction("Mask Spaxels…")
+            msk_act.setEnabled(is_cube)
+            msk_act.triggered.connect(fp.mask_spaxels)
+
+        bkg_act = menu.addAction("Background Image & WCS Alignment…")
+        bkg_act.setEnabled(hasattr(self, 'bkg_image_btn') and self.bkg_image_btn.isEnabled())
+        bkg_act.triggered.connect(self._show_bkg_image_dialog)
+
+        menu.addSeparator()
+        rst_act = menu.addAction("Reset Cube View")
+        rst_act.setEnabled(FITS_DATA is not None)
+        rst_act.triggered.connect(self._cube_reset_view)
+
+        pos = (self.canvas.mapToGlobal(event.guiEvent.pos())
+               if getattr(event, 'guiEvent', None) is not None else QCursor.pos())
+        menu.exec_(pos)
+
+    def _show_white_light_image(self):
+        """Return the cube viewer from any parameter/quality map to the white-light cube."""
+        if FITS_DATA is None:
+            return
+        self._map_refresher = None
+        self._cbar_label = ''
+        cmap = self.cube_cmap_combo.currentText() if hasattr(self, 'cube_cmap_combo') else 'gray'
+        self.draw_image(FITS_DATA, cmap=cmap, scale='linear', from_fits=True)
+
+    def _show_shortcuts_dialog(self):
+        QMessageBox.information(
+            self, 'HyperCube Keyboard & Mouse Shortcuts',
+            '<b>Cube Map Canvas</b><br>'
+            '• <b>Hover / Click</b>: preview spaxel spectrum / lock &amp; unlock spaxel<br>'
+            '• <b>Left-drag</b>: adjust image brightness &amp; contrast<br>'
+            '• <b>Scroll wheel</b>: zoom cube in / out<br><br>'
+            '<b>Spectrum Canvas</b><br>'
+            '• <b>Hold C + drag</b>: live channel-map wavelength window<br>'
+            '• <b>Hold X / V + drag</b>: continuum sideband windows for channel-map subtraction<br>'
+            '• <b>D</b> (two clicks/drag): draw linear continuum region<br>'
+            '• <b>S</b> (click knots, Enter): draw spline continuum region<br>'
+            '• <b>P</b> (two clicks): draw Chebyshev polynomial continuum region<br>'
+            '• <b>G</b>: place / adjust Gaussian emission-line component<br>'
+            '• <b>Right-click</b>: reset spectrum zoom')
+
+    def _show_about_dialog(self):
+        QMessageBox.about(
+            self, 'About HyperCube',
+            f'<b>HyperCube v{__version__}</b><br><br>'
+            'Interactive &amp; batch per-spaxel emission-line and stellar-continuum '
+            'fitting for IFU spectroscopy (KCWI, MUSE, JWST).<br><br>'
+            'Kader et al. (2025, 2026)')
+
     def create_menu_bar_VisualizerWindow(self):
-        """Creates and returns the menu bar for ViewerWindow"""
+        """Build the native top-of-screen menu bar for HyperCube."""
         menu_bar = QMenuBar(self)
+        # Keep native macOS screen-top menu bar enabled on darwin.
+        fp = self.fit_params_window
 
-        # File Menu
+        def _act(menu, text, slot=None, shortcut=None, checkable=False, role=QAction.NoRole):
+            a = QAction(text, self)
+            a.setMenuRole(role)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            if checkable:
+                a.setCheckable(True)
+            if slot is not None:
+                a.triggered.connect(slot)
+            menu.addAction(a)
+            return a
+
+        # ── 1. File ──────────────────────────────────────────────────────────
         file_menu = menu_bar.addMenu("File")
-        open_action = QAction("Import (Cmd+I)", self)
-        open_action.setShortcut(QKeySequence("Cmd+O" if sys.platform == "darwin" else "Ctrl+O"))
-        save_action = QAction("Save (Cmd+S)", self)
-        save_action.setShortcut(QKeySequence("Cmd+S" if sys.platform == "darwin" else "Ctrl+S"))
-        exit_action = QAction("Exit", self)
-        exit_action.triggered.connect(self.close)
-
-        save_session_action = QAction("Save Session…", self)
-        save_session_action.triggered.connect(self.save_session)
-        load_session_action = QAction("Load Session…", self)
-        load_session_action.triggered.connect(self.load_session)
-
-        file_menu.addAction(open_action)
-        file_menu.addAction(save_action)
+        _act(file_menu, "Open FITS Cube…", self.open_fits_file, "Ctrl+O")
+        _act(file_menu, "Load Session…", self.load_session, "Ctrl+Shift+O")
+        _act(file_menu, "Save Session…", self.save_session, "Ctrl+S")
         file_menu.addSeparator()
-        file_menu.addAction(save_session_action)
-        file_menu.addAction(load_session_action)
-        file_menu.addSeparator()
-        file_menu.addAction(exit_action)
 
-        # View Menu
+        def _load_fit_and_show():
+            fp.load_cube_fit()
+            if isinstance(df_fit, pd.DataFrame) and len(df_fit) > 0:
+                self._show_fit_dock()
+
+        _act(file_menu, "Load Cube Fit (CSV)…", _load_fit_and_show)
+        self._act_save_fit_csv  = _act(file_menu, "Save Cube Fit (CSV)…", fp.save_cube_fit, "Ctrl+E")
+        self._act_save_fit_fits = _act(file_menu, "Save Cube Fit (FITS Maps)…", fp.save_fit_result_fitsfile)
+        file_menu.addSeparator()
+
+        def _load_tpl_and_show():
+            fp.load_template()
+            if len(df_cont) > 0:
+                self._show_fit_dock()
+
+        _act(file_menu, "Load Rest-Frame Template…", _load_tpl_and_show)
+        self._act_save_template = _act(file_menu, "Save Rest-Frame Template…", fp.save_template)
+        file_menu.addSeparator()
+        self._act_open_agnpipe = _act(file_menu, "Open in AGNPipe…", fp.open_in_agnpipe)
+        file_menu.addSeparator()
+        _act(file_menu, "Quit HyperCube", self.close, "Ctrl+Q", role=QAction.QuitRole)
+
+        def _sync_file_menu():
+            has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
+            has_model = isinstance(globals().get('df_cont'), pd.DataFrame) and len(df_cont) > 0
+            self._act_save_fit_csv.setEnabled(has_fit)
+            self._act_save_fit_fits.setEnabled(has_fit)
+            self._act_open_agnpipe.setEnabled(has_fit)
+            self._act_save_template.setEnabled(has_model)
+        file_menu.aboutToShow.connect(_sync_file_menu)
+        _sync_file_menu()
+
+        # ── 2. Cube ──────────────────────────────────────────────────────────
+        cube_menu = menu_bar.addMenu("Cube")
+        _act(cube_menu, "Target Metadata (Source, z, R)…", fp._show_source_dialog)
+        self._act_meas_errors = _act(cube_menu, "Measurement Errors (1σ)…", fp.open_measurement_errors_dialog)
+        self._act_selfsky     = _act(cube_menu, "Self-Sky Subtraction…", fp.open_selfsky_dialog)
+        cube_menu.addSeparator()
+        self._act_bkg_overlay = _act(cube_menu, "Background Image & WCS Alignment…", self._show_bkg_image_dialog)
+        cube_menu.addSeparator()
+        self._act_wl_scale   = _act(cube_menu, "Wavelength Scale Factor (λ)…", self.press_scaleWL_button)
+        self._act_flux_scale = _act(cube_menu, "Flux Scale Factor (F)…", self.press_scaleflux_button)
+
+        def _sync_cube_menu():
+            loaded = FITS_DATA is not None
+            is_cube = loaded and not getattr(self, 'is_1d_spectrum', False)
+            self._act_meas_errors.setEnabled(is_cube)
+            self._act_selfsky.setEnabled(is_cube)
+            self._act_wl_scale.setEnabled(loaded)
+            self._act_flux_scale.setEnabled(loaded)
+            self._act_bkg_overlay.setEnabled(
+                hasattr(self, 'bkg_image_btn') and self.bkg_image_btn.isEnabled())
+        cube_menu.aboutToShow.connect(_sync_cube_menu)
+        _sync_cube_menu()
+
+        # ── 3. Model ─────────────────────────────────────────────────────────
+        model_menu = menu_bar.addMenu("Model")
+
+        def _add_blank_region():
+            self._show_fit_dock()
+            fp._on_add_region_button_click()
+
+        def _add_stellar_region():
+            self._show_fit_dock()
+            fp.open_stellar_templates()
+
+        self._act_add_region = _act(model_menu, "Add Blank Spectral Region", _add_blank_region, "Ctrl+Shift+R")
+        self._act_stellar_tpl = _act(model_menu, "Fit Stellar Continuum (pPXF)…", _add_stellar_region)
+        self._act_smart_constraints = _act(model_menu, "Smart Constraints…", fp.open_smart_constraints_dialog)
+        model_menu.addSeparator()
+        _act(model_menu, "Load Rest-Frame Template…", _load_tpl_and_show)
+        self._act_save_template_m = _act(model_menu, "Save Rest-Frame Template…", fp.save_template)
+        model_menu.addSeparator()
+        _act(model_menu, "Load Initial Guesses (CSV)…", lambda: [fp.open_file(), self._show_fit_dock()])
+        _act(model_menu, "Save Initial Guesses (CSV)…", fp.save_file)
+
+        def _sync_model_menu():
+            ed = fp._edit_mode()
+            has_model = isinstance(globals().get('df_cont'), pd.DataFrame) and len(df_cont) > 0
+            self._act_add_region.setEnabled(not ed)
+            self._act_smart_constraints.setEnabled(not ed and len(df) > 0)
+            self._act_save_template_m.setEnabled(has_model)
+        model_menu.aboutToShow.connect(_sync_model_menu)
+
+        # ── 4. Fit ───────────────────────────────────────────────────────────
+        fit_menu = menu_bar.addMenu("Fit")
+        _act(fit_menu, "Fit Current Spaxel", fp.fit_single_spaxel, "Ctrl+Return")
+        self._act_edit_spaxel   = _act(fit_menu, "Edit / Clear Current Spaxel Fit…", fp.clear_spaxel_fit)
+        self._act_cancel_edit   = _act(fit_menu, "Cancel Spaxel Edit", fp.cancel_spaxel_edit)
+        fit_menu.addSeparator()
+        _act(fit_menu, "Fit Entire Cube", fp.fit_cube, "Ctrl+Shift+Return")
+        fit_menu.addSeparator()
+
+        self._act_seq_fit = _act(
+            fit_menu, "Sequential Core → Outflow",
+            lambda checked: fp.sequential_fit_checkbox.setChecked(bool(checked)),
+            checkable=True)
+        self._act_vseed_fit = _act(
+            fit_menu, "Velocity-Seeded Centroids (V-seed)",
+            lambda checked: fp.velocity_seed_checkbox.setChecked(bool(checked)),
+            checkable=True)
+        self._act_cik_prior = _act(
+            fit_menu, "CiK Context Prior",
+            lambda checked: fp.cik_prior_checkbox.setChecked(bool(checked)),
+            checkable=True)
+
+        def _prompt_cik_lambda():
+            val, ok = QInputDialog.getDouble(
+                self, 'CiK Prior Weight (λ)',
+                'Prior weight λ (fit minimizes χ² − 2λ·ln p(M|C)):',
+                fp.cik_lambda_spin.value(), 0.0, 100.0, 2)
+            if ok:
+                fp.cik_lambda_spin.setValue(val)
+
+        def _prompt_worker_cores():
+            ncpu = max(1, os.cpu_count() or 2)
+            val, ok = QInputDialog.getInt(
+                self, 'Parallel Worker Cores',
+                f'Worker processes for Fit Cube (1 = serial, max {ncpu}):',
+                fp._fit_worker_count(), 1, ncpu, 1)
+            if ok:
+                fp._cores_spin.setValue(val)
+
+        self._act_cik_lambda = _act(fit_menu, "CiK Prior Weight (λ)…", _prompt_cik_lambda)
+        self._act_cores      = _act(fit_menu, "Parallel Worker Cores…", _prompt_worker_cores)
+        fit_menu.addSeparator()
+
+        # Post-fit tools live here per user preference
+        self._act_rectify = _act(fit_menu, "Rectify Bad Fits…", fp.fix_fits)
+        self._act_nbavg   = _act(fit_menu, "Neighbour Average…", fp.open_neighbor_average_dialog)
+        fit_menu.addSeparator()
+        self._act_clear_all = _act(fit_menu, "Clear All Cube Fits…", fp.clear_all_fits)
+
+        def _sync_fit_menu():
+            has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
+            ed = fp._edit_mode()
+            self._act_cancel_edit.setEnabled(ed)
+            self._act_edit_spaxel.setEnabled(self.current_spaxel is not None and not ed)
+            self._act_seq_fit.blockSignals(True)
+            self._act_seq_fit.setChecked(fp.sequential_fit_checkbox.isChecked())
+            self._act_seq_fit.blockSignals(False)
+            self._act_vseed_fit.blockSignals(True)
+            self._act_vseed_fit.setChecked(fp.velocity_seed_checkbox.isChecked())
+            self._act_vseed_fit.blockSignals(False)
+            fp._refresh_cik_prior_control()
+            self._act_cik_prior.setEnabled(fp.cik_prior_checkbox.isEnabled())
+            self._act_cik_prior.blockSignals(True)
+            self._act_cik_prior.setChecked(fp.cik_prior_checkbox.isChecked())
+            self._act_cik_prior.blockSignals(False)
+            self._act_cik_lambda.setEnabled(fp.cik_lambda_spin.isEnabled())
+            self._act_cik_lambda.setText(f"CiK Prior Weight (λ = {fp.cik_lambda_spin.value():.2f})…")
+            self._act_cores.setText(f"Parallel Worker Cores ({fp._fit_worker_count()})…")
+            self._act_rectify.setEnabled(has_fit)
+            self._act_nbavg.setEnabled(has_fit)
+            self._act_clear_all.setEnabled(has_fit or bool(spaxel_overrides))
+        fit_menu.aboutToShow.connect(_sync_fit_menu)
+
+        # ── 5. Maps ──────────────────────────────────────────────────────────
+        maps_menu = menu_bar.addMenu("Maps")
+        self._act_white_light = _act(maps_menu, "Show White-Light Cube Image", self._show_white_light_image)
+        _act(maps_menu, "Mask Spaxels (Map / S/N Gate)…", fp.mask_spaxels, "Ctrl+M")
+        maps_menu.addSeparator()
+
+        qa_sub = maps_menu.addMenu("Quality Maps")
+        for _qlabel, _qcol, _qcmap, _qcenter in fp.QUALITY_MAPS:
+            _qa = QAction(_qlabel, self)
+            _qa.setMenuRole(QAction.NoRole)
+            _qa.triggered.connect(
+                lambda _checked=False, c=_qcol, m=_qcmap, z=_qcenter, lb=_qlabel:
+                fp.show_quality_map(c, cmap=m, center_zero=z, label=lb))
+            qa_sub.addAction(_qa)
+
+        line_maps_sub = maps_menu.addMenu("Fitted Parameter Maps")
+
+        def _populate_line_maps():
+            line_maps_sub.clear()
+            has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
+            if not has_fit and (not isinstance(df_stellar, pd.DataFrame) or len(df_stellar) == 0):
+                empty = QAction("(No cube fit loaded)", self)
+                empty.setEnabled(False)
+                line_maps_sub.addAction(empty)
+                return
+            if has_fit and isinstance(df, pd.DataFrame) and len(df) > 0:
+                for _, lrow in df.iterrows():
+                    try:
+                        lid = int(np.int64(lrow['Line_ID']))
+                        rid = int(np.int64(lrow['region_ID']))
+                        lname = str(lrow['Line_Name'])
+                    except Exception:
+                        continue
+                    lsub = line_maps_sub.addMenu(f"{lname}  (Region {rid + 1})")
+                    for _plbl, _pkey in (('Amplitude', 'Amp_fit'),
+                                         ('Centroid [Å]', 'Centroid_fit'),
+                                         ('Velocity [km/s]', 'v_fit'),
+                                         ('Dispersion σ [km/s]', 'Sigma_fit')):
+                        pa = QAction(_plbl, self)
+                        pa.setMenuRole(QAction.NoRole)
+                        pa.triggered.connect(
+                            lambda _c=False, r=rid, k=f"{lid}~{_pkey}":
+                            fp.on_fit_button_click(r, k))
+                        lsub.addAction(pa)
+            if isinstance(df_stellar, pd.DataFrame) and len(df_stellar) > 0 and 'cont_type' in df_cont.columns:
+                sregs = df_cont[df_cont['cont_type'] == 'stellar']
+                if len(sregs) > 0:
+                    line_maps_sub.addSeparator()
+                    for _, srow in sregs.iterrows():
+                        srid = int(np.int64(srow['region_ID']))
+                        sname = str(srow.get('Continuum Name', f'Region {srid + 1}'))
+                        va = QAction(f"Stellar V [km/s] — {sname}", self)
+                        va.setMenuRole(QAction.NoRole)
+                        va.triggered.connect(lambda _c=False, r=srid: fp._stellar_map('stellar_V', r))
+                        sa = QAction(f"Stellar σ [km/s] — {sname}", self)
+                        sa.setMenuRole(QAction.NoRole)
+                        sa.triggered.connect(lambda _c=False, r=srid: fp._stellar_map('stellar_sigma', r))
+                        line_maps_sub.addAction(va)
+                        line_maps_sub.addAction(sa)
+
+        line_maps_sub.aboutToShow.connect(_populate_line_maps)
+
+        maps_menu.addSeparator()
+        self._act_snr_contour = _act(
+            maps_menu, "Show S/N Gate Contour",
+            self.set_snr_contour_visible, checkable=True)
+        self._act_edited_overlay = _act(
+            maps_menu, "Highlight Edited Spaxels",
+            lambda _checked: self.toggle_edited_overlay(), checkable=True)
+        self._act_prior_overlay = _act(
+            maps_menu, "Highlight CiK Prior-Applied Spaxels",
+            lambda _checked: self.toggle_prior_overlay(), checkable=True)
+
+        def _sync_maps_menu():
+            self._act_white_light.setEnabled(FITS_DATA is not None)
+            self._act_snr_contour.blockSignals(True)
+            self._act_snr_contour.setChecked(bool(getattr(self, '_show_snr_contour', False)))
+            self._act_snr_contour.blockSignals(False)
+            self._act_edited_overlay.blockSignals(True)
+            self._act_edited_overlay.setChecked(bool(getattr(self, '_edited_overlay_on', False)))
+            self._act_edited_overlay.blockSignals(False)
+            self._act_prior_overlay.blockSignals(True)
+            self._act_prior_overlay.setChecked(bool(getattr(self, '_prior_overlay_on', False)))
+            self._act_prior_overlay.blockSignals(False)
+        maps_menu.aboutToShow.connect(_sync_maps_menu)
+
+        # ── 6. View ──────────────────────────────────────────────────────────
         view_menu = menu_bar.addMenu("View")
-        view_menu.addAction(QAction("Zoom In", self))
-        view_menu.addAction(QAction("Zoom Out", self))
+        self._act_show_fit_dock = _act(
+            view_menu, "Show Fit Parameters Panel",
+            lambda _checked: self.toggle_fit_params_dock(), "Ctrl+J", checkable=True)
+        self._act_show_bounds = _act(
+            view_menu, "Show Parameter Bounds Columns",
+            fp.set_show_param_bounds, "Ctrl+B", checkable=True)
+        self._act_show_residuals = _act(
+            view_menu, "Show Spectrum Residuals Strip",
+            self.set_residuals_visible, checkable=True)
+        self._act_show_residuals.setChecked(True)
+        view_menu.addSeparator()
+
+        self._attach_cube_display_submenus(view_menu)
+
+        orient_menu = view_menu.addMenu("Orientation & Axes")
+        self._xform_actions = [
+            _act(orient_menu, "Rotate 90° Clockwise",        lambda: self._cube_rotate(90)),
+            _act(orient_menu, "Rotate 90° Counter-Clockwise", lambda: self._cube_rotate(-90)),
+            _act(orient_menu, "Flip Horizontal",             lambda: self._cube_flip('h')),
+            _act(orient_menu, "Flip Vertical",               lambda: self._cube_flip('v')),
+        ]
+        for _xa in self._xform_actions:
+            _xa.setEnabled(bool(getattr(self, '_data_loaded', False)))
+        orient_menu.addSeparator()
+        self._act_radec_coords = _act(
+            orient_menu, "Show RA/Dec Coordinates",
+            lambda _checked: self._cube_toggle_coords(), checkable=True)
+
+        view_menu.addSeparator()
+        _act(view_menu, "Reset Cube View", self._cube_reset_view)
+        _act(view_menu, "Reset Spectrum Zoom",
+             lambda: self.reset_zoom() if getattr(self, 'spectrum_ax', None) is not None else None)
         view_menu.addSeparator()
         add_ui_scale_menu(self, view_menu)
 
-        # Help Menu
+        def _sync_view_menu():
+            vis = self.fit_params_dock is not None and self.fit_params_dock.isVisible()
+            self._act_show_fit_dock.blockSignals(True)
+            self._act_show_fit_dock.setChecked(vis)
+            self._act_show_fit_dock.blockSignals(False)
+            self._act_show_bounds.blockSignals(True)
+            self._act_show_bounds.setChecked(bool(getattr(fp, '_show_param_bounds', False)))
+            self._act_show_bounds.blockSignals(False)
+            self._act_show_residuals.blockSignals(True)
+            self._act_show_residuals.setChecked(bool(getattr(self, '_show_residuals', True)))
+            self._act_show_residuals.blockSignals(False)
+            is_cube = FITS_DATA is not None and not getattr(self, 'is_1d_spectrum', False)
+            for _xa in self._xform_actions:
+                _xa.setEnabled(is_cube)
+            self._act_radec_coords.setEnabled(is_cube)
+            self._act_radec_coords.blockSignals(True)
+            self._act_radec_coords.setChecked(getattr(self, '_cube_coords_mode', 'xy') == 'radec')
+            self._act_radec_coords.blockSignals(False)
+        view_menu.aboutToShow.connect(_sync_view_menu)
+
+        # ── 7. Help ──────────────────────────────────────────────────────────
         help_menu = menu_bar.addMenu("Help")
-        help_menu.addAction(QAction("About", self))
+        _act(help_menu, "Keyboard & Mouse Shortcuts…", self._show_shortcuts_dialog)
+        _act(help_menu, "About HyperCube", self._show_about_dialog, role=QAction.AboutRole)
 
         return menu_bar
 
-    def showEvent(self, event):
-        """Ensure ViewerWindow always has its own menu bar when focused"""
-        self.setMenuBar(self.create_menu_bar_VisualizerWindow())
-        super().showEvent(event)
-
+    def _init_fit_params_dock(self):
+        """Create FitParamsWindow and place it in the bottom half of the right-column L-split."""
+        if self.fit_params_dock is not None:
+            return
+        self.fit_params_window = FitParamsWindow(
+            viewer_window=self, df=df, df_cont=df_cont, current_line=''
+        )
+        self.fit_params_dock = _FitDockPanel(self.right_splitter)
+        self.fit_params_dock.setWidget(self.fit_params_window.centralWidget())
+        self.fit_params_dock.visibilityChanged.connect(self._on_dock_visibility_changed)
+        self.right_splitter.addWidget(self.fit_params_dock)
+        self.right_splitter.setStretchFactor(0, 3)
+        self.right_splitter.setStretchFactor(1, 2)
+        self.fit_params_dock.hide()
+        self.open_fit_params_button.setText("▼  Fit Parameters")
 
     def _ensure_fit_params_open_and_add_region(self):
-        """Called after each interactive continuum draw (D-key).
-        
-        Guarantees:
-        1. The Fit Parameters dock is created and visible (never accidentally closes it).
-        2. The newly-added spectral region frame is always appended to the panel.
+        """Called after each interactive continuum draw (D/S/P keys).
+
+        Guarantees the Fit Parameters dock is visible and appends the newly
+        created spectral region card.
         """
         new_id = len(df_cont) - 1  # index of the region just added
-
         if self.fit_params_dock is None:
-            # First ever open: create the dock. FitParamsWindow.__init__ will
-            # call add_spectral_frame for region 0 via its own init logic.
-            self.toggle_fit_params_dock()
-            # __init__ only adds region 0; if somehow more regions exist, add them
-            for extra_id in range(1, len(df_cont)):
-                self.fit_params_window.add_spectral_frame(
-                    f"Spectral Region {extra_id + 1}", df_cont, df, ID=extra_id, addframe=False
-                )
-        else:
-            # Dock already exists — make sure it is visible (never hide it here)
-            if not self.fit_params_dock.isVisible():
-                self.fit_params_dock.show()
-                self.resizeDocks([self.fit_params_dock], [self.width() // 2], Qt.Horizontal)
-                self.open_fit_params_button.setText("Fit Params \u25c0")
-            # Always add the new region frame explicitly
-            self.fit_params_window.add_spectral_frame(
-                f"Spectral Region {new_id + 1}", df_cont, df, ID=new_id, addframe=False
-            )
+            self._init_fit_params_dock()
+        if not self.fit_params_dock.isVisible():
+            self._show_fit_dock()
+        self.fit_params_window.add_spectral_frame(
+            f"Spectral Region {new_id + 1}", df_cont, df, ID=new_id, addframe=False
+        )
 
     def toggle_fit_params_dock(self):
-        """Toggle the Fit Parameters panel between docked and hidden states.
-        
-        First call: creates FitParamsWindow and docks it on the right side of
-        ViewerWindow as a QDockWidget.  Subsequent calls show/hide the dock so
-        the viewer layout is never obscured by a floating window.
-        """
-        # --- First-time creation ---
+        """Toggle the Fit Parameters panel between docked and hidden states."""
         if self.fit_params_dock is None:
-            # Create the FitParamsWindow (still a QMainWindow; we just embed it)
-            self.fit_params_window = FitParamsWindow(
-                viewer_window=self, df=df, df_cont=df_cont, current_line=''
-            )
-
-            # Wrap it in a QDockWidget
-            self.fit_params_dock = QDockWidget("Fit Parameters", self)
-            self.fit_params_dock.setObjectName("FitParamsDock")
-            self.fit_params_dock.setAllowedAreas(
-                Qt.BottomDockWidgetArea | Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea
-            )
-            # Embed the central widget of FitParamsWindow (the scroll area etc.)
-            self.fit_params_dock.setWidget(self.fit_params_window.centralWidget())
-            self.fit_params_dock.setFeatures(
-                QDockWidget.DockWidgetMovable |
-                QDockWidget.DockWidgetFloatable |
-                QDockWidget.DockWidgetClosable
-            )
-            # Keep the button label in sync when the user closes the dock via its X
-            self.fit_params_dock.visibilityChanged.connect(self._on_dock_visibility_changed)
-
-            self.addDockWidget(Qt.BottomDockWidgetArea, self.fit_params_dock)
-            # Size the dock to ~40% of the window height
-            self.resizeDocks([self.fit_params_dock], [self.height() * 2 // 5], Qt.Vertical)
-            self.open_fit_params_button.setText("▲  Fit Parameters")
-            return
-
-        # --- Toggle visibility on subsequent calls ---
+            self._init_fit_params_dock()
         if self.fit_params_dock.isVisible():
             self.fit_params_dock.hide()
             self.open_fit_params_button.setText("▼  Fit Parameters")
         else:
-            self.fit_params_dock.show()
-            # Re-apply height whenever the dock is shown again
-            self.resizeDocks([self.fit_params_dock], [self.height() * 2 // 5], Qt.Vertical)
-            self.open_fit_params_button.setText("▲  Fit Parameters")
+            self._show_fit_dock()
 
     def _on_dock_visibility_changed(self, visible):
-        """Keep the toggle button label in sync when dock is closed via its own X button."""
+        """Keep the toggle button label and View menu checkmark in sync."""
         if visible:
             self.open_fit_params_button.setText("▲  Fit Parameters")
         else:
             self.open_fit_params_button.setText("▼  Fit Parameters")
+        act = getattr(self, '_act_show_fit_dock', None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(bool(visible))
+            act.blockSignals(False)
 
     def open_fit_params_window(self):
         """Opens the FitParamsWindow when the button is clicked.
@@ -7666,27 +8552,43 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         self._sequential_fit = False   # sequential core→outflow fit mode (off by default)
         self._velocity_seed_fit = False  # per-spaxel velocity-seeded cube fits (off by default)
         self._last_velocity_seeds = None  # hcvs.SeedResult of the last seeded cube fit
+        self._show_param_bounds = False   # collapse the 6 min/max bound columns by default
+        self._collapsed_regions = set()   # region_IDs currently collapsed as 1-line accordions
+        self._active_inline_editor = None
         self.current_line = current_line
         self.setWindowTitle("Fit Parameters")
-        
-        # self.create_menu_bar_FitParamsWindow()  # Add menu bar
-        # Assign the menu bar explicitly to this window
-        self.setMenuBar(self.create_menu_bar_FitParamsWindow())
+        self.buttons_dict = {}
+
+        # Share target metadata pills (Source, z, R) placed on ViewerWindow's bar
+        self.source_name_button     = viewer_window.source_name_button
+        self.source_redshift_button = viewer_window.source_redshift_button
+        self.resolving_power_button = viewer_window.resolving_power_button
+        self.source_name_button.clicked.connect(
+            lambda: self.on_button_click(data_frame=df_obs, frame_id=0, button_name='sourcename'))
+        self.source_redshift_button.clicked.connect(
+            lambda: self.on_button_click(data_frame=df_obs, frame_id=0, button_name='redshift'))
+        self.resolving_power_button.clicked.connect(
+            lambda: self.on_button_click(data_frame=df_obs, frame_id=0, button_name='resolvingpower'))
+        self.sync_obs_buttons()
 
         self.main_widget = QWidget()
         self.setCentralWidget(self.main_widget)
         layout = QVBoxLayout(self.main_widget)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
 
-        # Scroll Area
+        # ── Pinned single-row Fit Action Strip (never scrolls out of view) ──
+        self.fit_action_bar = self._create_pinned_fit_bar()
+        layout.addWidget(self.fit_action_bar)
+
+        # Scroll Area (holds Spectral Region cards only)
         self.scroll_area = QScrollArea(self.main_widget)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        layout.addWidget(self.scroll_area)
+        layout.addWidget(self.scroll_area, 1)
 
         # ── Embedded fit-progress bar ──────────────────────────────────────
-        # Shown in-panel (at the bottom of the Fit Parameters dock) while a
-        # Fit Cube / Rectify run is in progress, instead of a separate popup.
         self.fit_progress_frame = QFrame()
         self.fit_progress_frame.setObjectName('fit_progress_frame')
         self.fit_progress_frame.setFrameShape(QFrame.StyledPanel)
@@ -7709,20 +8611,18 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         self._fit_cancelled = False
         layout.addWidget(self.fit_progress_frame)
 
-        # Container for frames inside the scroll area
+        # Container for spectral region cards inside the scroll area
         self.scroll_container = QWidget()
-        # Vertical layout: obs toolbar at top, then one spectral region card per row
         self.outer_scroll_layout = QVBoxLayout(self.scroll_container)
         self.outer_scroll_layout.setSpacing(8)
-        self.outer_scroll_layout.setContentsMargins(4, 4, 4, 4)
-        # scroll_layout alias points to same layout for compatibility
+        self.outer_scroll_layout.setContentsMargins(2, 2, 2, 2)
         self.scroll_layout = self.outer_scroll_layout
         self.scroll_container.setLayout(self.outer_scroll_layout)
         self.scroll_container.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
         self.scroll_area.setWidget(self.scroll_container)
 
-        self._build_obs_and_fit_toolbar(df_obs)
-        
+        self._refresh_fit_action_bar()
+
         if len(df_cont) == 0:
             self.spectral_count = 0
         else:
@@ -7730,48 +8630,11 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             self.add_spectral_frame("Spectral Region 1", df_cont, df, ID=0, addframe=False)
 
         self.setGeometry(100, 100, 1200, 400)
-        # Note: visibility is now managed by the QDockWidget in ViewerWindow.
-
-    def create_menu_bar_FitParamsWindow(self):
-        """Creates the menu bar for this window"""
-        menu_bar = QMenuBar(self)
-        self.setMenuBar(menu_bar)  # Assign it to the window
-
-        # File Menu
-        file_menu = menu_bar.addMenu("File")
-        open_action = QAction("Open (Cmd+O)", self)
-        open_action.setShortcut(QKeySequence("Cmd+O" if sys.platform == "darwin" else "Ctrl+O"))
-        save_action = QAction("Save (Cmd+S)", self)
-        save_action.setShortcut(QKeySequence("Cmd+S" if sys.platform == "darwin" else "Ctrl+S"))
-        exit_action = QAction("Exit", self)
-        exit_action.triggered.connect(self.close)
-
-        file_menu.addAction(open_action)
-        file_menu.addAction(save_action)
-        file_menu.addSeparator()
-        file_menu.addAction(exit_action)
-
-        # Edit Menu
-        edit_menu = menu_bar.addMenu("Edit")
-        edit_menu.addAction(QAction("Undo", self))
-        edit_menu.addAction(QAction("Redo", self))
-
-        # View Menu
-        view_menu = menu_bar.addMenu("View")
-        view_menu.addAction(QAction("Zoom In", self))
-        view_menu.addAction(QAction("Zoom Out", self))
-        view_menu.addSeparator()
-        add_ui_scale_menu(self, view_menu)
-
-        # Help Menu
-        help_menu = menu_bar.addMenu("Help")
-        help_menu.addAction(QAction("About", self))
-
-        return menu_bar  # Return the menu bar
+        # Note: visibility is managed by the QDockWidget in ViewerWindow.
 
     def _add_spline_continuum_buttons(self, regionID, grid_layout):
         """Compact panel display for a spline continuum region: name, type,
-        x-range, knot count, an Edit-knots button, and the delete button."""
+        x-range, knot count, and an Edit-knots button."""
         reg = df_cont.loc[df_cont['region_ID'] == regionID]
         if len(reg) == 0:
             return
@@ -7783,29 +8646,27 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         for c, lbl in enumerate(labels):
             grid_layout.addWidget(QLabel(lbl), 0, c)
 
-        # Editable name (same behaviour as linear regions)
-        name_btn = FrameButton(name, 0, 0, regionID, 'continuum~Continuum Name')
+        name_btn = FrameButton(name, 0, 0, regionID, 'continuum~Continuum Name', cell_role='input')
         name_btn.clicked.connect(partial(self.on_button_click, data_frame=df_cont,
                                          frame_id=regionID, button_name='continuum~Continuum Name'))
         grid_layout.addWidget(name_btn, 1, 0)
         self.buttons_dict[(regionID, 'continuum~Continuum Name')] = name_btn
 
-        # Read-only display cells
-        type_btn = FrameButton('spline', 0, 1, regionID, 'continuum~cont_type')
+        type_btn = FrameButton('spline', 0, 1, regionID, 'continuum~cont_type', cell_role='readonly')
         type_btn.setDisabled(True)
         grid_layout.addWidget(type_btn, 1, 1)
 
-        x1_btn = FrameButton(_fmt(min(kx)) if kx else '—', 0, 2, regionID, 'continuum~x1')
+        x1_btn = FrameButton(_fmt(min(kx)) if kx else '—', 0, 2, regionID, 'continuum~x1', cell_role='readonly')
         x1_btn.setDisabled(True)
         grid_layout.addWidget(x1_btn, 1, 2)
         self.buttons_dict[(regionID, 'continuum~x1')] = x1_btn
 
-        x2_btn = FrameButton(_fmt(max(kx)) if kx else '—', 0, 3, regionID, 'continuum~x2')
+        x2_btn = FrameButton(_fmt(max(kx)) if kx else '—', 0, 3, regionID, 'continuum~x2', cell_role='readonly')
         x2_btn.setDisabled(True)
         grid_layout.addWidget(x2_btn, 1, 3)
         self.buttons_dict[(regionID, 'continuum~x2')] = x2_btn
 
-        nk_btn = FrameButton(str(len(kx)), 0, 4, regionID, 'continuum~nknots')
+        nk_btn = FrameButton(str(len(kx)), 0, 4, regionID, 'continuum~nknots', cell_role='readonly')
         nk_btn.setDisabled(True)
         grid_layout.addWidget(nk_btn, 1, 4)
         self.buttons_dict[(regionID, 'continuum~nknots')] = nk_btn
@@ -7814,15 +8675,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         edit_btn.clicked.connect(partial(self._edit_spline_knots, regionID))
         grid_layout.addWidget(edit_btn, 1, 5)
 
-        del_btn = FrameButton('x', 0, 6, regionID, 'continuum_delete')
-        del_btn.setStyleSheet("background-color: lightcoral; color: black;")
-        del_btn.clicked.connect(partial(self.on_deleteregion_button_click, frame_id=regionID))
-        grid_layout.addWidget(del_btn, 1, 6)
-        self.buttons_dict[(regionID, 'continuum_delete')] = del_btn
-
     def _add_poly_continuum_buttons(self, regionID, grid_layout):
-        """Compact panel display for a polynomial (Chebyshev) continuum region:
-        name, type, x-range, degree, an Edit-degree button, and delete."""
+        """Compact panel display for a polynomial (Chebyshev) continuum region."""
         reg = df_cont.loc[df_cont['region_ID'] == regionID]
         if len(reg) == 0:
             return
@@ -7834,7 +8688,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         for c, lbl in enumerate(labels):
             grid_layout.addWidget(QLabel(lbl), 0, c)
 
-        name_btn = FrameButton(str(r['Continuum Name']), 0, 0, regionID, 'continuum~Continuum Name')
+        name_btn = FrameButton(str(r['Continuum Name']), 0, 0, regionID, 'continuum~Continuum Name', cell_role='input')
         name_btn.clicked.connect(partial(self.on_button_click, data_frame=df_cont,
                                          frame_id=regionID, button_name='continuum~Continuum Name'))
         grid_layout.addWidget(name_btn, 1, 0)
@@ -7845,7 +8699,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 (_fmt(r['x1']), 'continuum~x1'),
                 (_fmt(r['x2']), 'continuum~x2'),
                 (deg_txt, 'continuum~poly_degree')], start=1):
-            b = FrameButton(txt, 0, c, regionID, key); b.setDisabled(True)
+            b = FrameButton(txt, 0, c, regionID, key, cell_role='readonly')
+            b.setDisabled(True)
             grid_layout.addWidget(b, 1, c)
             self.buttons_dict[(regionID, key)] = b
 
@@ -7853,15 +8708,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         edit_btn.clicked.connect(partial(self._edit_poly_degree, regionID))
         grid_layout.addWidget(edit_btn, 1, 5)
 
-        del_btn = FrameButton('x', 0, 6, regionID, 'continuum_delete')
-        del_btn.setStyleSheet("background-color: lightcoral; color: black;")
-        del_btn.clicked.connect(partial(self.on_deleteregion_button_click, frame_id=regionID))
-        grid_layout.addWidget(del_btn, 1, 6)
-        self.buttons_dict[(regionID, 'continuum_delete')] = del_btn
-
     def _add_stellar_continuum_buttons(self, regionID, grid_layout):
-        """Compact panel for a stellar (pPXF) continuum region: name, type,
-        library, editable V / σ / scale (+ h3/h4), a Refit Stellar button, delete."""
+        """Compact panel for a stellar (pPXF) continuum region."""
         reg = df_cont.loc[df_cont['region_ID'] == regionID]
         if len(reg) == 0:
             return
@@ -7881,7 +8729,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
         for c, (lbl, key, txt, editable) in enumerate(cells):
             grid_layout.addWidget(QLabel(lbl), 0, c)
-            b = FrameButton(txt, 0, c, regionID, key)
+            b = FrameButton(txt, 0, c, regionID, key, cell_role=('input' if editable else 'readonly'))
             if editable:
                 b.clicked.connect(partial(self.on_button_click, data_frame=df_cont,
                                           frame_id=regionID, button_name=key))
@@ -7891,41 +8739,35 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             self.buttons_dict[(regionID, key)] = b
 
         ncol = len(cells)
+        grid_layout.addWidget(QLabel(''), 0, ncol)
         refit = QPushButton('Refit Stellar')
         refit.setToolTip('Re-run pPXF for the current spaxel')
         refit.clicked.connect(partial(self._refit_stellar_region, regionID))
         grid_layout.addWidget(refit, 1, ncol)
 
+        grid_layout.addWidget(QLabel(''), 0, ncol + 1)
         fitcube = QPushButton('Fit Stellar (Cube)')
         fitcube.setToolTip('Run pPXF on every SNR-gated spaxel → stellar V/σ maps')
         fitcube.clicked.connect(self.fit_stellar_cube)
         grid_layout.addWidget(fitcube, 1, ncol + 1)
 
-        # V/σ map buttons: header label above, current-spaxel best-fit value on
-        # the button face; clicking displays the corresponding cube map.
         cur_V, cur_sig = self._current_stellar_kin(regionID)
         grid_layout.addWidget(QLabel('V map'), 0, ncol + 2)
         vmap = QPushButton(_fmt(cur_V))
+        vmap.setProperty("cellRole", "map")
+        vmap.setCursor(Qt.PointingHandCursor)
         vmap.setToolTip('Show this region\'s stellar velocity map (current spaxel value shown)')
         vmap.clicked.connect(partial(self._stellar_map, 'stellar_V', regionID))
         grid_layout.addWidget(vmap, 1, ncol + 2)
         self.buttons_dict[(regionID, 'stellar~vmap')] = vmap
         grid_layout.addWidget(QLabel('σ map'), 0, ncol + 3)
         smap = QPushButton(_fmt(cur_sig))
+        smap.setProperty("cellRole", "map")
+        smap.setCursor(Qt.PointingHandCursor)
         smap.setToolTip('Show this region\'s stellar dispersion map (current spaxel value shown)')
         smap.clicked.connect(partial(self._stellar_map, 'stellar_sigma', regionID))
         grid_layout.addWidget(smap, 1, ncol + 3)
         self.buttons_dict[(regionID, 'stellar~smap')] = smap
-
-        del_btn = FrameButton('x', 0, ncol + 4, regionID, 'continuum_delete')
-        del_btn.setStyleSheet("background-color: lightcoral; color: black;")
-        if self._edit_mode():
-            del_btn.setEnabled(False)
-            del_btn.setToolTip('Disabled while editing a single spaxel (schema is locked)')
-        else:
-            del_btn.clicked.connect(partial(self.on_deleteregion_button_click, frame_id=regionID))
-        grid_layout.addWidget(del_btn, 1, ncol + 4)
-        self.buttons_dict[(regionID, 'continuum_delete')] = del_btn
 
     def _edit_poly_degree(self, regionID):
         """Dialog to change a polynomial region's degree; re-seeds the Chebyshev
@@ -8168,192 +9010,282 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                        #     width: 64px;
                        # """)
                        
-                       if col >= 5:  # Check the 'fit' column in df_cont
-                           # button.setStyleSheet("""
-                           #     font-family: "Segoe UI";
-                           #     font-size: 12pt;
-                           #     border: 2px solid;
-                           #     border-color: black;
-                           #     border-radius: 5px;
-                           #     padding-right: 10px;
-                           #     padding-left: 10px;
-                           #     padding-top: 5px;
-                           #     padding-bottom: 5px;
-                           #     background-color: darkgrey;
-                           #     color: white;
-                           #     font: bold;
-                           #     width: 64px;
-                           # """)
-                           button.setDisabled(True)  # Disable the button
+                       if col >= 5:
+                           button.set_cell_role('readonly')
+                           button.setDisabled(True)
                        else:
+                           button.set_cell_role('input')
+                           button.setToolTip(f'Click to edit {col_name} inline (Tab / Enter)')
                            button.clicked.connect(partial(self.on_button_click, data_frame=df_cont, frame_id=regionID, button_name=button_name))
-                       
+
                        grid_layout.addWidget(button, 1, col)
-       
-                       # Store the button reference in buttons_dict by row/col
                        self.buttons_dict[(regionID, button_name)] = button
-                       
-                       if col == 6:
-                            button_name = 'continuum_delete'
-                            delete_region_button = FrameButton('x', row, col, regionID, button_name)
-                            delete_region_button.setStyleSheet("""
-                                background-color: lightcoral; color: black;
-                                color: k;
-                            """)
-                            if self._edit_mode():
-                                delete_region_button.setEnabled(False)
-                                delete_region_button.setToolTip('Disabled while editing a single spaxel (schema is locked)')
-                            else:
-                                delete_region_button.clicked.connect(partial(self.on_deleteregion_button_click, frame_id=regionID))
 
-                            grid_layout.addWidget(delete_region_button, 1, col+1)
-                            # Store the button reference in buttons_dict by row/col
-                            self.buttons_dict[(regionID, button_name)] = delete_region_button
-                       
-                       
-    def add_spectral_lines_button_header(self, grid_layout):
-        # The per-line 'SNR' column was removed: Mask Spaxels -> S/N tab now
-        # owns the S/N gate (same compute_snr_map, and 'any line, >' reproduces
-        # the old button's behaviour spaxel-for-spaxel), and exposes the line
-        # selection and all/any combination the buttons could not.
-        button_columns = [
-            'Line Name', 
-            '<i>&lambda;</i><sub>rest</sub>', 
-            '<i>f</i><sub>&lambda;,0</sub>', 
-            '<i>f</i><sub>&lambda;,0,min</sub>', 
-            '<i>f</i><sub>&lambda;,0,max</sub>', 
-            '<i>&lambda;</i><sub>obs,0</sub>', 
-            '<i>&lambda;</i><sub>obs,0,min</sub>',
-            '<i>&lambda;</i><sub>obs,0,max</sub>',
-            '&sigma;<sub>0</sub> [km/s]',
-            '&sigma;<sub>0,min</sub> [km/s]',
-            '&sigma;<sub>0,max</sub> [km/s]',
-            '<i>f</i><sub>&lambda;,fit</sub>',
-            '<i>&lambda;</i><sub>obs,fit</sub>',
-            'v<sub>fit</sub>',
-            '&sigma;<sub>fit</sub> [km/s]'
-        ]
-    
-        for col, col_name in enumerate(button_columns):
-            label = QLabel(col_name)
-            label.setTextFormat(Qt.RichText)  # Enable HTML formatting
-            if col == 0:
-                label.setStyleSheet("""
-                    font-size: 12pt;
-                """)
+    def _visible_line_columns(self):
+        """Return (header_labels, df_col_names) for spectral line rows.
+
+        By default, the 6 min/max bound columns are collapsed so each region card
+        shows 9 spacious columns + delete; bounds remain directly editable inside
+        each parameter's click dialog or can be expanded via View -> Show Parameter
+        Bounds Columns (or the Bounds toggle on the Fit bar).
+        """
+        if getattr(self, '_show_param_bounds', False):
+            headers = [
+                'Line Name',
+                '<i>&lambda;</i><sub>rest</sub>',
+                '<i>f</i><sub>&lambda;,0</sub>',
+                '<i>f</i><sub>&lambda;,0,min</sub>',
+                '<i>f</i><sub>&lambda;,0,max</sub>',
+                '<i>&lambda;</i><sub>obs,0</sub>',
+                '<i>&lambda;</i><sub>obs,0,min</sub>',
+                '<i>&lambda;</i><sub>obs,0,max</sub>',
+                '&sigma;<sub>0</sub> [km/s]',
+                '&sigma;<sub>0,min</sub> [km/s]',
+                '&sigma;<sub>0,max</sub> [km/s]',
+                '<i>f</i><sub>&lambda;,fit</sub>',
+                '<i>&lambda;</i><sub>obs,fit</sub>',
+                'v<sub>fit</sub>',
+                '&sigma;<sub>fit</sub> [km/s]',
+            ]
+            cols = [
+                'Line_Name', 'Rest Wavelength',
+                'Amp_0', 'Amp_0_lowlim', 'Amp_0_highlim',
+                'Centroid_0', 'Centroid_0_lowlim', 'Centroid_0_highlim',
+                'Sigma_0', 'Sigma_0_lowlim', 'Sigma_0_highlim',
+                'Amp_fit', 'Centroid_fit', 'v_fit', 'Sigma_fit',
+            ]
+        else:
+            headers = [
+                'Line Name',
+                '<i>&lambda;</i><sub>rest</sub>',
+                '<i>f</i><sub>&lambda;,0</sub>',
+                '<i>&lambda;</i><sub>obs,0</sub>',
+                '&sigma;<sub>0</sub> [km/s]',
+                '<i>f</i><sub>&lambda;,fit</sub>',
+                '<i>&lambda;</i><sub>obs,fit</sub>',
+                'v<sub>fit</sub>',
+                '&sigma;<sub>fit</sub> [km/s]',
+            ]
+            cols = [
+                'Line_Name', 'Rest Wavelength',
+                'Amp_0', 'Centroid_0', 'Sigma_0',
+                'Amp_fit', 'Centroid_fit', 'v_fit', 'Sigma_fit',
+            ]
+        return headers, cols
+
+    @staticmethod
+    def _format_sigma_bound_kms(raw_val, cen0):
+        try:
+            v = float(raw_val)
+        except (TypeError, ValueError):
+            return ''
+        if np.isnan(v):
+            return ''
+        if np.isinf(v):
+            return '-inf' if v < 0 else 'inf'
+        return _fmt_param(sigma_wl_to_kms(v, cen0), 'Sigma_0_lowlim')
+
+    def _style_line_param_button(self, button, row_series, col_name):
+        """Set tooltip (and a subtle border cue when bounds columns are collapsed)
+        on Amp_0 / Centroid_0 / Sigma_0 buttons so active bounds remain visible."""
+        if col_name not in ('Amp_0', 'Centroid_0', 'Sigma_0'):
+            return
+        lo_col, hi_col = f'{col_name}_lowlim', f'{col_name}_highlim'
+        lo_raw = _safe_float(row_series.get(lo_col, np.nan))
+        hi_raw = _safe_float(row_series.get(hi_col, np.nan))
+        if col_name == 'Sigma_0':
+            cen0 = row_series.get('Centroid_0', np.nan)
+            lo_str = self._format_sigma_bound_kms(lo_raw, cen0) or '0'
+            hi_str = self._format_sigma_bound_kms(hi_raw, cen0) or 'inf'
+            unit = ' km/s'
+        else:
+            lo_str = _fmt_param(lo_raw, lo_col) or ('-inf' if col_name == 'Centroid_0' else '0')
+            hi_str = _fmt_param(hi_raw, hi_col) or 'inf'
+            unit = ' Å' if col_name == 'Centroid_0' else ''
+
+        if col_name == 'Centroid_0':
+            has_custom = (not np.isnan(lo_raw) and np.isfinite(lo_raw)) or (not np.isnan(hi_raw) and np.isfinite(hi_raw))
+        else:
+            has_custom = ((not np.isnan(lo_raw) and np.isfinite(lo_raw) and lo_raw != 0.0)
+                          or (not np.isnan(hi_raw) and np.isfinite(hi_raw)))
+
+        val_txt = self._line_button_text(row_series, col_name)
+        button.setToolTip(
+            f"{col_name}: {val_txt}{unit}\n"
+            f"Bounds: [{lo_str}, {hi_str}]{unit}\n"
+            "Click to edit inline (Tab / Enter)  ·  Right-click to edit bounds")
+        if has_custom and not getattr(self, '_show_param_bounds', False):
+            button.set_cell_role("inputBounded")
+        else:
+            button.set_cell_role("input")
+        button.setStyleSheet("")
+
+    def _format_line_name_face(self, row_series):
+        """Return (face_text, tooltip_text) for a Line_Name cell including K-group & tie badges."""
+        lname = str(row_series.get('Line_Name', ''))
+        kg = self._kgroup_of(lname)
+        badges = []
+        tip_lines = [f"Line: {lname}", "Click to edit name, constraints & kinematic group"]
+        if kg:
+            ref = self._kgroup_reference(kg)
+            if ref == lname:
+                badges.append(f"{kg}★")
+                tip_lines.append(f"Kinematic group: {kg} (reference anchor)")
             else:
-                label.setStyleSheet("""
-                    font-size: 12pt;
-                    padding-left: 10px;
-                """)
-            # label.setStyleSheet("""
-            #     font-family: "Segoe UI";
-            #     font-size: 12pt;
-            #     border: none;
-            #     padding-right: 10px;
-            #     padding-left: 10px;
-            #     padding-top: 5px;
-            #     padding-bottom: 5px;
-            #     background-color: snow;
-            #     color: black;
-            #     font: bold;
-            #     width: 64px;
-            # """)
+                badges.append(kg)
+                tip_lines.append(f"Kinematic group: {kg}" + (f" (tied to {ref})" if ref else ""))
+        cval = row_series.get('constraints', None)
+        has_expr = False
+        if isinstance(cval, str) and cval.strip() not in ('', "['', '', '', '', '']", '[]', 'nan'):
+            try:
+                parsed = ast.literal_eval(cval)
+                if isinstance(parsed, list):
+                    non_kg = [s.strip() for s in parsed if s and s.strip() and not s.strip().startswith(('cen ==', 'sigma =='))]
+                    has_expr = bool(non_kg)
+                    if non_kg:
+                        tip_lines.append("Constraints: " + "; ".join(non_kg))
+            except Exception:
+                pass
+        elif isinstance(cval, list):
+            non_kg = [s.strip() for s in cval if s and str(s).strip() and not str(s).strip().startswith(('cen ==', 'sigma =='))]
+            has_expr = bool(non_kg)
+            if non_kg:
+                tip_lines.append("Constraints: " + "; ".join(non_kg))
+        if has_expr:
+            badges.append("🔒")
+        face = f"{lname}  [{' '.join(badges)}]" if badges else lname
+        return face, "\n".join(tip_lines)
+
+    def _refresh_line_name_badges(self):
+        """Refresh all Line_Name cell badges & region header summaries after constraint/K-group edits."""
+        if not isinstance(df, pd.DataFrame) or len(df) == 0:
+            return
+        for _, rseries in df.iterrows():
+            try:
+                rid = int(np.int64(rseries['region_ID']))
+                lid = int(np.int64(rseries['Line_ID']))
+            except Exception:
+                continue
+            btn = self.buttons_dict.get((rid, f"{lid}~Line_Name"))
+            if btn is not None:
+                face, tip = self._format_line_name_face(rseries)
+                btn.setText(face)
+                btn.setToolTip(tip)
+        self._refresh_region_summaries()
+
+    def _region_summary_text(self, region_id):
+        """1-line summary shown on a Spectral Region accordion header."""
+        parts = []
+        if isinstance(df_cont, pd.DataFrame) and len(df_cont) > 0:
+            creg = df_cont[np.int64(df_cont['region_ID']) == int(region_id)]
+            if len(creg) > 0:
+                r = creg.iloc[0]
+                ctype = str(r.get('cont_type', 'linear') or 'linear')
+                x1, x2 = _safe_float(r.get('x1')), _safe_float(r.get('x2'))
+                if np.isfinite(x1) and np.isfinite(x2):
+                    parts.append(f"{ctype} · {x1:.0f}–{x2:.0f} Å")
+                else:
+                    parts.append(ctype)
+        if isinstance(df, pd.DataFrame) and 'region_ID' in df.columns and len(df) > 0:
+            lreg = df[np.int64(df['region_ID']) == int(region_id)]
+            nl = len(lreg)
+            parts.append(f"{nl} line{'s' if nl != 1 else ''}")
+            kgs = sorted({self._kgroup_of(str(n)) for n in lreg['Line_Name']} - {''})
+            if kgs:
+                parts.append(", ".join(kgs))
+        return "  ·  ".join(parts)
+
+    def _refresh_region_summaries(self):
+        for i in range(self.scroll_layout.count()):
+            w = self.scroll_layout.itemAt(i).widget()
+            if isinstance(w, QFrame) and hasattr(w, '_summary_lbl') and hasattr(w, '_region_id'):
+                w._summary_lbl.setText(self._region_summary_text(w._region_id))
+
+    def _configure_line_cell_button(self, button, row_series, region_id, col_name):
+        button_name = button.feature
+        if 'fit' in col_name:
+            button.set_cell_role("map")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(f"Click to display {col_name} 2D map on the cube")
+            button.clicked.connect(partial(self.on_fit_button_click, frame_id=region_id, button_name=button_name))
+            return
+        button.clicked.connect(partial(self.on_button_click, data_frame=df, frame_id=region_id, button_name=button_name))
+
+        if col_name == 'Line_Name':
+            face, tip = self._format_line_name_face(row_series)
+            button.setText(face)
+            button.setToolTip(tip)
+            _clr = self._line_overlay_color(row_series['Line_ID'])
+            if _clr:
+                button.setStyleSheet(
+                    f"QPushButton {{ border-left: 3px solid {_clr}; text-align: left; padding-left: 7px; }}")
+        elif col_name in ('Amp_0', 'Centroid_0', 'Sigma_0'):
+            self._style_line_param_button(button, row_series, col_name)
+            button.rightClicked.connect(
+                partial(self._show_param_bounds_dialog, region_id, button_name))
+        else:
+            button.set_cell_role("input")
+            button.setToolTip(f"Click to edit {col_name} inline (Tab / Enter)")
+
+    def add_spectral_lines_button_header(self, grid_layout):
+        headers, _ = self._visible_line_columns()
+        for col, col_name in enumerate(headers):
+            label = QLabel(col_name)
+            label.setTextFormat(Qt.RichText)
+            is_fit = '_fit' in col_name or 'fit</sub>' in col_name
+            clr = "#7dd3fc" if is_fit else "#94a3b8"
+            pad = "padding-left: 4px;" if col > 0 else ""
+            label.setStyleSheet(f"color: {clr}; {ui_font_css('small')} font-weight: bold; {pad}")
             grid_layout.addWidget(label, 2, col)
-
-
 
     @staticmethod
     def _line_button_text(row, col_name):
-        """Text for one line-parameter button. Shared by the full panel rebuild
-        and the single-line append so the two cannot drift apart — they had
-        already drifted into showing raw repr()s for the min/max columns."""
+        """Text for one line-parameter button."""
         if col_name in ('Sigma_0', 'Sigma_0_lowlim', 'Sigma_0_highlim'):
-            # σ stored in Å; displayed as velocity dispersion (km/s)
+            if col_name != 'Sigma_0':
+                try:
+                    v = float(row[col_name])
+                    if np.isinf(v):
+                        return '-inf' if v < 0 else 'inf'
+                except (TypeError, ValueError):
+                    pass
             return _fmt_param(sigma_wl_to_kms(row[col_name], row['Centroid_0']), col_name)
         if 'fit' in col_name.lower() or col_name in ('SNR', 'Rest Wavelength'):
+            if col_name == 'Rest Wavelength':
+                return _fmt_param(row.get('Rest Wavelength', np.nan), col_name)
             return ''
         return _fmt_param(row[col_name], col_name)
 
-    def add_spectral_lines(self, regionID, grid_layout):
+    def add_spectral_lines(self, regionID, grid_layout, del_col=None):
         global df_cont, df
-        # Add Data (spectral line buttons)
         df_region = df.loc[np.int64(df['region_ID']) == np.int64(regionID)]
-        
+        _, button_columns = self._visible_line_columns()
+        if del_col is None:
+            del_col = len(button_columns)
+
         for row in range(df_region.shape[0]):
-            button_columns = ['Line_Name', 'Rest Wavelength', 
-                              'Amp_0', 'Amp_0_lowlim', 'Amp_0_highlim',
-                              'Centroid_0', 'Centroid_0_lowlim', 'Centroid_0_highlim',
-                              'Sigma_0','Sigma_0_lowlim','Sigma_0_highlim',
-                              'Amp_fit', 'Centroid_fit', 'v_fit', 'Sigma_fit']
-            
-            main_row_index = 3 + row * 2  # Reserve extra row space
-            limits_row_index = main_row_index + 1  # Place limit buttons in a separate row
-            
-            button_height = 24  # Standardized button height
-            
+            row_series = df_region.iloc[row]
+            main_row_index = 3 + row * 2
+            line_id = np.int64(np.float64(row_series['Line_ID']))
+
             for col, col_name in enumerate(button_columns):
-                # print(type(df_region.iloc[row][col_name]),df_region.iloc[row][col_name])
-                button_name = str(np.int64(df_region.iloc[row]['Line_ID']))+'~'+str(col_name)
-                button_text = self._line_button_text(df_region.iloc[row], col_name)
-
-                # button_text = str(df_region.iloc[row][col_name]) if 'fit' not in col_name.lower() else ''
+                button_name = f"{line_id}~{col_name}"
+                button_text = self._line_button_text(row_series, col_name)
                 button = FrameButton(button_text, row, col, regionID, button_name)
-                # button.setStyleSheet("""
-                #     font-family: "Segoe UI";
-                #     font-size: 8pt;
-                #     border: 2px solid;
-                #     border-color: steelblue;
-                #     border-radius: 5px;
-                #     padding: 5px 10px;
-                #     background-color: lightskyblue;
-                #     color: black;
-                #     font: bold;
-                # """)
-                if 'fit' in col_name:  # Check the 'fit' column
-                    # button.setStyleSheet("""
-                    #     font-family: "Segoe UI";
-                    #     font-size: 12pt;
-                    #     border: 2px solid;
-                    #     border-color: black;
-                    #     border-radius: 5px;
-                    #     padding: 5px 10px;
-                    #     background-color: darkgrey;
-                    #     color: white;
-                    #     font: bold;
-                    # """)
-                    # button.setDisabled(True)  # Disable the button
-                    button.clicked.connect(partial(self.on_fit_button_click, frame_id=regionID, button_name=button_name))
-                else:
-                    button.clicked.connect(partial(self.on_button_click, data_frame=df, frame_id=regionID, button_name=button_name))
-
-                # Colored border matching this line's component overlay color
-                if col_name == 'Line_Name':
-                    _clr = self._line_overlay_color(df_region.iloc[row]['Line_ID'])
-                    if _clr:
-                        button.setStyleSheet(
-                            f"border: 2px solid {_clr}; border-radius: 4px;")
-
+                button.setFixedHeight(ui_px(24))
+                self._configure_line_cell_button(button, row_series, regionID, col_name)
                 grid_layout.addWidget(button, main_row_index, col)
-                
-                # Store button reference
                 self.buttons_dict[(regionID, button_name)] = button
-                
-                line_id = np.float64(df_region.iloc[row]['Line_ID'])
-                line_id = np.int64(line_id)
 
-            # Delete button at the rightmost position of each line row.
-            # Disabled in edit mode to preserve the locked schema (same lines
-            # everywhere) so line maps stay hole-free.
-            del_line_btn = FrameButton('x', row, len(button_columns), regionID, f'del_line_{line_id}')
-            del_line_btn.setFixedHeight(ui_px(24))
-            del_line_btn.setStyleSheet("background-color: lightcoral; color: black;")
+            del_line_btn = FrameButton('✕', row, del_col, regionID, f'del_line_{line_id}', cell_role='danger')
+            del_line_btn.setFixedSize(ui_px(22), ui_px(22))
             if self._edit_mode():
                 del_line_btn.setEnabled(False)
                 del_line_btn.setToolTip('Disabled while editing a single spaxel (schema is locked)')
             else:
+                del_line_btn.setToolTip('Delete this emission line')
                 del_line_btn.clicked.connect(partial(self.on_deleteline_button_click, frame_id=regionID, line_id=line_id))
-            grid_layout.addWidget(del_line_btn, main_row_index, len(button_columns))
+            grid_layout.addWidget(del_line_btn, main_row_index, del_col)
             self.buttons_dict[(regionID, f'del_line_{line_id}')] = del_line_btn
                 
     def refresh_displayed_map(self):
@@ -8667,26 +9599,25 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                             df[col] = np.int64(df[col])
     
                 # Clear the existing layout
+                self.buttons_dict.clear()
                 for i in reversed(range(self.scroll_layout.count())):
                     widget = self.scroll_layout.itemAt(i).widget()
                     if isinstance(widget, QFrame):
                         self.scroll_layout.removeWidget(widget)
                         widget.deleteLater()
-    
+
                 # Populate the UI with the loaded data
-                self.add_spaxel_info_frame('Observation Data', df_cont, df, df_obs)
+                self._refresh_fit_action_bar()
                 for ID in np.unique(df_cont['region_ID']):
                     ID = np.int64(ID)
                     self.add_spectral_frame(f'Spectral Region {ID+1}', df_cont, df, ID, addframe=False)
                     self.viewer_window.rebuild_plot(region_ID=ID, from_file=True, show_init=True, show_fit=False, x=0, y=0)
-    
+
                 print(f"File loaded: {file_path}")
-    
+
             except Exception as e:
                 print(f"Error opening file: {e}")
 
-
-            
     def toggle_fullscreen(self):
         """Toggles full screen mode"""
         if self.isFullScreen():
@@ -8695,33 +9626,34 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             self.showFullScreen()
 
     def keyPressEvent(self, event):
-        """Handle key press events"""
-        if event.key() == Qt.Key_S and (event.modifiers() & Qt.ControlModifier):  # Check for Cmd/Ctrl + S
-            self.save_file()  # Trigger save file dialog
-        if event.key() == Qt.Key_O and (event.modifiers() & Qt.ControlModifier):  # Check for Cmd/Ctrl + S
-            self.open_file()  # Trigger save file dialog
-        # if event.key() == Qt.Key_D:  # If 'D' key is pressed
-        #     self.spectral_count += 1
-        #     ID = self.spectral_count - 1
-        #     IDName = ID +1
-        #     self.add_spectral_frame(f"Spectral Region {IDName}", df_cont, df, ID, addframe=True)
-        #debugging
-        if event.key() == Qt.Key_F:
+        """Handle key press events (Cmd/Ctrl+O and Cmd/Ctrl+S belong to the top menu bar)."""
+        if event.key() == Qt.Key_F and not event.modifiers():
             print(df)
-            # print(self.buttons_dict)
-            # print(df.iloc[0])
-            # print(df_fit.iloc[0])
-            
-            # for col, val in df_cont.iloc[0].items():  # Assuming a single row
-            #     print(f"{col}: {val}")
+            return
+        super().keyPressEvent(event)
 
-    def _build_obs_and_fit_toolbar(self, df_obs):
-        """Build a compact single-row toolbar at the top of the scroll area.
-        
-        Left side: editable observation fields (Source, z, R).
-        Right side: fit action buttons in a horizontal row.
-        A '+ Spectral Region' button sits at the far right.
-        Everything lives in a slim QFrame added to scroll_layout.
+    def sync_obs_buttons(self):
+        """Sync the Source / z / R pills on the Viewer Bar from df_obs."""
+        _name = df_obs.loc[0, 'sourcename']     if len(df_obs) > 0 else ''
+        _z    = df_obs.loc[0, 'redshift']       if len(df_obs) > 0 else ''
+        _rp   = df_obs.loc[0, 'resolvingpower'] if len(df_obs) > 0 else ''
+        self.source_name_button.setText(f'Source: {_name}')
+        self.source_redshift_button.setText(f'z: {_z}')
+        self.resolving_power_button.setText(f'R: {_rp}')
+        if R_PROVENANCE:
+            self.resolving_power_button.setToolTip(
+                f'Resolving power R = {_rp}\nDerived from: {R_PROVENANCE}\n'
+                'Nominal for the configuration — click to override.')
+        else:
+            self.resolving_power_button.setToolTip('Resolving power R — click to edit')
+
+    def _create_pinned_fit_bar(self):
+        """Build the single-row pinned Fit Action Strip above the region scroll area.
+
+        All I/O, cube conditioning (Self-Sky, Measurement Errors), post-fit tools
+        (Rectify, Neighbour Average, Clear All Fits), and overlays live in the
+        native macOS top-of-screen menu bar; this strip holds only the immediate
+        model-building, fitting, and map-inspection controls.
         """
         frame = QFrame()
         frame.setFrameShape(QFrame.StyledPanel)
@@ -8729,260 +9661,320 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         frame.setObjectName('obs_toolbar_frame')
         frame.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
 
-        # Stack category rows vertically so buttons keep their natural width and
-        # legible text instead of being squeezed into a single horizontal row.
-        vbox = QVBoxLayout(frame)
-        vbox.setContentsMargins(8, 4, 8, 4)
-        vbox.setSpacing(4)
-
-        def _new_row():
-            r = QHBoxLayout()
-            r.setContentsMargins(0, 0, 0, 0)
-            r.setSpacing(6)
-            return r
-
-        def _cat_label(text):
-            lab = QLabel(text)
-            lab.setStyleSheet(f'color: gray; {ui_font_css("small")}')
-            return lab
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(6, 3, 6, 3)
+        row.setSpacing(6)
 
         def _vsep():
             s = QFrame(); s.setFrameShape(QFrame.VLine); s.setFrameShadow(QFrame.Sunken)
             return s
 
-        # ── Row 1: Observation fields + per-spaxel actions ──────────────────
-        row1 = _new_row()
+        # ── Model setup: [+ Region][▾] + [Smart Constraints…] ───────────────
+        reg_group = QHBoxLayout()
+        reg_group.setContentsMargins(0, 0, 0, 0)
+        reg_group.setSpacing(1)
 
-        _name = df_obs.loc[0, 'sourcename']    if len(df_obs) > 0 else ''
-        _z    = df_obs.loc[0, 'redshift']      if len(df_obs) > 0 else ''
-        _rp   = df_obs.loc[0, 'resolvingpower'] if len(df_obs) > 0 else ''
+        self.add_region_button = QPushButton('+ Region')
+        self.add_region_button.setFixedHeight(ui_px(26))
+        self.add_region_button.clicked.connect(self._on_add_region_button_click)
+        reg_group.addWidget(self.add_region_button)
 
-        self.source_name_button    = SpaxelButton(f'Source: {_name}',  'Source Name')
-        self.source_redshift_button= SpaxelButton(f'z: {_z}',          'Source Redshift')
-        self.resolving_power_button= SpaxelButton(f'R: {_rp}',         'Resolving Power')
-        if R_PROVENANCE:
-            self.resolving_power_button.setToolTip(
-                f'Resolving power R = {_rp}\nDerived from: {R_PROVENANCE}\n'
-                f'This is the nominal value for the configuration — click to override.')
+        self.add_region_menu_btn = QPushButton('▾')
+        self.add_region_menu_btn.setFixedSize(ui_px(20), ui_px(26))
+        self.add_region_menu_btn.setToolTip('More ways to add a region (Stellar pPXF, Template…)')
+        self.add_region_menu_btn.clicked.connect(self._show_add_region_menu)
+        reg_group.addWidget(self.add_region_menu_btn)
+        row.addLayout(reg_group)
 
-        row1.addWidget(_cat_label('Observation:'))
-        for btn in [self.source_name_button,
-                    self.source_redshift_button,
-                    self.resolving_power_button]:
-            btn.setFixedHeight(ui_px(28))
-            row1.addWidget(btn)
+        self.smart_constraints_button = QPushButton('Smart Constraints…')
+        self.smart_constraints_button.setFixedHeight(ui_px(26))
+        self.smart_constraints_button.clicked.connect(self.open_smart_constraints_dialog)
+        row.addWidget(self.smart_constraints_button)
 
-        self.source_name_button.clicked.connect(
-            partial(self.on_button_click, data_frame=df_obs, frame_id=0, button_name='sourcename'))
-        self.source_redshift_button.clicked.connect(
-            partial(self.on_button_click, data_frame=df_obs, frame_id=0, button_name='redshift'))
-        self.resolving_power_button.clicked.connect(
-            partial(self.on_button_click, data_frame=df_obs, frame_id=0, button_name='resolvingpower'))
+        row.addWidget(_vsep())
 
-        row1.addWidget(_vsep())
+        # ── Single-spaxel actions ────────────────────────────────────────────
+        self.fit_spaxel_button       = QPushButton('Fit Spaxel')
+        self.clear_spaxel_fit_button = QPushButton('Edit Spaxel')
+        self.cancel_edit_button      = QPushButton('Cancel Edit')
 
-        # ── Per-spaxel fit buttons ──────────────────────────────────────────
-        row1.addWidget(_cat_label('This Spaxel:'))
-
-        self.fit_spaxel_button        = QPushButton('Fit This Spaxel')
-        self.clear_spaxel_fit_button  = QPushButton('Clear Spaxel Fit')
-        self.cancel_edit_button       = QPushButton('Cancel Edit')
-
-        self.fit_spaxel_button.setToolTip('Fit the emission-line model to the currently selected spaxel')
+        self.fit_spaxel_button.setToolTip('Fit the emission-line model to the currently selected spaxel (Cmd/Ctrl+Return)')
         self.clear_spaxel_fit_button.setToolTip(
-            'Remove this spaxel\'s fit and enter edit mode so you can re-specify the\n'
-            'continuum type and line guesses, then refit with "Fit This Spaxel"'
-        )
-        self.cancel_edit_button.setToolTip(
-            'Discard the in-progress edit and restore this spaxel\'s original fit')
-
-        self.toggle_edited_button     = QPushButton('Toggle Edited')
-        self.toggle_edited_button.setToolTip(
-            'Show/hide translucent blue boxes marking spaxels that have a per-spaxel edit')
-        self.stellar_template_button  = QPushButton('Stellar Template…')
-        self.stellar_template_button.setToolTip(
-            'Fit a stellar continuum (pPXF) to this spaxel and add it as a region')
+            'Enter single-spaxel edit mode: clear this spaxel\'s fit so you can adjust\n'
+            'its continuum or line guesses, then refit with "Fit Spaxel"')
+        self.cancel_edit_button.setToolTip('Discard the in-progress edit and restore this spaxel\'s original fit')
+        self.cancel_edit_button.setStyleSheet(
+            "QPushButton { border: 1px solid #d7801a; color: #ffa02f; }")
 
         self.fit_spaxel_button.clicked.connect(self.fit_single_spaxel)
         self.clear_spaxel_fit_button.clicked.connect(self.clear_spaxel_fit)
         self.cancel_edit_button.clicked.connect(self.cancel_spaxel_edit)
-        self.toggle_edited_button.clicked.connect(lambda: self.viewer_window.toggle_edited_overlay())
-        self.stellar_template_button.clicked.connect(self.open_stellar_templates)
-        # Cancel Edit is only meaningful while editing a single spaxel.
-        self.cancel_edit_button.setEnabled(self._edit_mode())
 
-        for btn in [self.fit_spaxel_button, self.clear_spaxel_fit_button,
-                    self.cancel_edit_button, self.toggle_edited_button,
-                    self.stellar_template_button]:
-            btn.setFixedHeight(ui_px(28))
-            row1.addWidget(btn)
-        row1.addStretch()
-        vbox.addLayout(row1)
+        for _b in (self.fit_spaxel_button, self.clear_spaxel_fit_button, self.cancel_edit_button):
+            _b.setFixedHeight(ui_px(26))
+            row.addWidget(_b)
 
-        # ── Row 2: Cube-level fit / map / mask actions ──────────────────────
-        row2 = _new_row()
-        row2.addWidget(_cat_label('Cube:'))
+        row.addWidget(_vsep())
 
-        self.smart_constraints_button    = QPushButton('Smart Constraints…')
-        self.meas_errors_button          = QPushButton('Measurement Errors…')
-        self.fit_cube_button             = QPushButton('Fit Cube')
-        self.fix_fit_button              = QPushButton('Rectify Bad Fits')
-        self.rchisq_map_button           = QPushButton('Quality Map ▾')
-        self.mask_button                 = QPushButton('Mask…')
-        self.selfsky_button              = QPushButton('Self-Sky…')
-        self.clear_all_fits_button       = QPushButton('Clear All Fits')
+        # ── Cube fit + persistent solver-options popover ─────────────────────
+        cube_group = QHBoxLayout()
+        cube_group.setContentsMargins(0, 0, 0, 0)
+        cube_group.setSpacing(2)
 
-        self.smart_constraints_button.clicked.connect(self.open_smart_constraints_dialog)
-        if self._edit_mode():
-            self.smart_constraints_button.setEnabled(False)
-            self.smart_constraints_button.setToolTip(
-                'Disabled while editing a single spaxel (schema is locked)')
-        else:
-            self.smart_constraints_button.setToolTip(
-                'Auto-assign kinematic groups, doublet flux ratios, and parameter\n'
-                'bounds for every line in the model, from a chosen physical scenario.')
-        self.meas_errors_button.clicked.connect(self.open_measurement_errors_dialog)
-        self.meas_errors_button.setToolTip(
-            'Choose where per-spaxel 1σ flux uncertainties come from: a variance /\n'
-            'error extension of the cube (or a sidecar file), or an empirical\n'
-            'estimate from the line-free continuum inside each fit window.\n'
-            'These weight the fit and set every reported parameter uncertainty.')
+        self.fit_cube_button = QPushButton('▶ Fit Cube')
+        self.fit_cube_button.setFixedHeight(ui_px(26))
+        self.fit_cube_button.setStyleSheet(
+            "QPushButton { background-color: #d7801a; color: white; font-weight: bold;"
+            "  border-radius: 4px; padding: 0 10px; }"
+            "QPushButton:hover { background-color: #ffa02f; }")
+        self.fit_cube_button.setToolTip('Fit all gated spaxels across the cube (Cmd/Ctrl+Shift+Return)')
         self.fit_cube_button.clicked.connect(partial(self.fit_cube))
-        self.fix_fit_button.clicked.connect(partial(self.fix_fits))
-        self.rchisq_map_button.clicked.connect(self.show_quality_menu)
+        cube_group.addWidget(self.fit_cube_button)
+
+        self.fit_options_button = QPushButton('⚙▾')
+        self.fit_options_button.setFixedHeight(ui_px(26))
+        self.fit_options_button.setToolTip('Configure cube solver options (Sequential, V-seed, CiK prior, Cores)')
+        self.fit_options_button.clicked.connect(self._show_fit_options_popup)
+        cube_group.addWidget(self.fit_options_button)
+        row.addLayout(cube_group)
+
+        self._solver_summary_btn = QPushButton('')
+        self._solver_summary_btn.setFixedHeight(ui_px(24))
+        self._solver_summary_btn.setStyleSheet(
+            f"QPushButton {{ color: #bbb; background: transparent; border: 1px dashed #555;"
+            f" border-radius: 3px; padding: 0 6px; {ui_font_css('small')} }}"
+            "QPushButton:hover { border-color: #d7801a; color: #fff; }")
+        self._solver_summary_btn.setToolTip('Active cube-fit solver configuration — click to adjust')
+        self._solver_summary_btn.clicked.connect(self._show_fit_options_popup)
+        row.addWidget(self._solver_summary_btn)
+
+        # Build the persistent solver-options popup (preserves state across rebuilds)
+        self._build_fit_options_popup()
+
+        row.addWidget(_vsep())
+
+        # ── Map inspection & masking ─────────────────────────────────────────
+        self.rchisq_map_button = QPushButton('Quality Map ▾')
+        self.rchisq_map_button.setFixedHeight(ui_px(26))
         self.rchisq_map_button.setToolTip(
             'Show a goodness-of-fit map: core/continuum ratio (≈1 good, ≫1 bad),\n'
-            'signed-residual z (missed/over-subtracted flux), runs z (shape errors),\n'
-            'calibrated continuum χ², or the native reduced χ²')
-        self.selfsky_button.clicked.connect(self.open_selfsky_dialog)
-        self.selfsky_button.setToolTip(
-            'Subtract a sky spectrum built from the cube\'s own object-free spaxels.\n'
-            'For additive sky residuals the reduction left behind — the kind the\n'
-            'fitter then finds in every spaxel. Non-destructive; Revert restores.')
-        self.mask_button.clicked.connect(partial(self.mask_spaxels))
+            'signed-residual z, runs z, continuum χ², or weighted reduced χ²')
+        self.rchisq_map_button.clicked.connect(self.show_quality_menu)
+        row.addWidget(self.rchisq_map_button)
+
+        self.mask_button = QPushButton('Mask…')
+        self.mask_button.setFixedHeight(ui_px(26))
         self.mask_button.setToolTip(
-            'Mask the displayed maps by any quality / line / stellar map criterion\n'
-            '(keep spaxels that satisfy it, hide the rest). Preview as a contour,\n'
-            'then accept; Unmask clears it.')
-        self.clear_all_fits_button.clicked.connect(self.clear_all_fits)
-        self.clear_all_fits_button.setToolTip(
-            'Remove ALL fit results for the whole cube (and per-spaxel edits).\n'
-            'The model definition is kept so you can re-fit.')
+            'Mask spaxels by map criterion or per-line S/N gate (Cmd/Ctrl+M)')
+        self.mask_button.clicked.connect(partial(self.mask_spaxels))
+        row.addWidget(self.mask_button)
 
-        for btn in [self.smart_constraints_button, self.meas_errors_button,
-                    self.fit_cube_button, self.fix_fit_button,
-                    self.rchisq_map_button, self.mask_button, self.selfsky_button,
-                    self.clear_all_fits_button]:
-            btn.setFixedHeight(ui_px(28))
-            row2.addWidget(btn)
+        row.addStretch()
 
-        # Sequential core→outflow fit toggle (no effect unless narrow/broad pairs exist)
-        self.sequential_fit_checkbox = QCheckBox('Sequential')
+        # ── Compact parameter-bounds column toggle ───────────────────────────
+        self.bounds_toggle_btn = QPushButton('Bounds')
+        self.bounds_toggle_btn.setCheckable(True)
+        self.bounds_toggle_btn.setChecked(self._show_param_bounds)
+        self.bounds_toggle_btn.setFixedHeight(ui_px(24))
+        self.bounds_toggle_btn.setToolTip(
+            'Show/hide the 6 min/max parameter bound columns in Spectral Region cards (Cmd/Ctrl+B).\n'
+            'When hidden, click any initial-guess cell to view or edit its bounds.')
+        self.bounds_toggle_btn.toggled.connect(self.set_show_param_bounds)
+        row.addWidget(self.bounds_toggle_btn)
+
+        self.open_agnpipe_button = None
+        return frame
+
+    def _build_fit_options_popup(self):
+        """Create the persistent popup panel holding cube solver controls."""
+        self._fit_options_popup = QFrame(self.viewer_window, Qt.Popup)
+        self._fit_options_popup.setFrameShape(QFrame.StyledPanel)
+        pv = QVBoxLayout(self._fit_options_popup)
+        pv.setContentsMargins(10, 8, 10, 8)
+        pv.setSpacing(6)
+
+        hdr = QLabel('<b>Cube Solver Settings</b>')
+        pv.addWidget(hdr)
+
+        self.sequential_fit_checkbox = QCheckBox('Sequential core → outflow')
         self.sequential_fit_checkbox.setChecked(getattr(self, '_sequential_fit', False))
         self.sequential_fit_checkbox.setToolTip(
-            'Sequential core→outflow fitting: fit the narrow core first, then fit\n'
-            'the broad component to the residual, then a joint polish. Breaks the\n'
-            'narrow/broad degeneracy — recommended for outflow / multi-component\n'
-            'lines. Only affects lines that have a broad (_b) partner.')
+            'Fit narrow core first, then broad component to residual, then joint polish.')
         self.sequential_fit_checkbox.toggled.connect(
-            lambda checked: setattr(self, '_sequential_fit', bool(checked)))
-        # Reserve room for the full label so it isn't clipped to "Sequentia".
-        _seq_w = self.sequential_fit_checkbox.sizeHint().width()
-        self.sequential_fit_checkbox.setMinimumWidth(_seq_w + 24)
-        row2.addWidget(self.sequential_fit_checkbox)
+            lambda checked: [setattr(self, '_sequential_fit', bool(checked)),
+                             self._update_solver_summary()])
+        pv.addWidget(self.sequential_fit_checkbox)
 
-        # Per-spaxel velocity seeds for Fit Cube (HyperCube_VelocitySeed)
-        self.velocity_seed_checkbox = QCheckBox('V-seed')
+        self.velocity_seed_checkbox = QCheckBox('Velocity-seeded centroids (V-seed)')
         self.velocity_seed_checkbox.setChecked(getattr(self, '_velocity_seed_fit', False))
         self.velocity_seed_checkbox.setToolTip(
-            'Velocity-seeded Fit Cube: before fitting, measure each spaxel\'s\n'
-            'velocity by matching all lines of a fit to the mean spectrum, median-\n'
-            'filter the map, and start every spaxel\'s line centroids (and any\n'
-            'centroid bounds) at that shift. Amplitudes, widths and components\n'
-            'still start from the model. Use when rotation moves lines far from\n'
-            'the initial guesses. Adds a few seconds; cube fits only.')
+            'Pre-measure each spaxel\'s velocity shift via matched filter before fitting.')
         self.velocity_seed_checkbox.toggled.connect(
-            lambda checked: setattr(self, '_velocity_seed_fit', bool(checked)))
-        self.velocity_seed_checkbox.setMinimumWidth(
-            self.velocity_seed_checkbox.sizeHint().width() + 24)
-        row2.addWidget(self.velocity_seed_checkbox)
+            lambda checked: [setattr(self, '_velocity_seed_fit', bool(checked)),
+                             self._update_solver_summary()])
+        pv.addWidget(self.velocity_seed_checkbox)
 
-        row2.addSpacing(12)
-        row2.addWidget(_vsep())
+        cik_row = QHBoxLayout()
+        cik_row.setContentsMargins(0, 0, 0, 0)
+        self.cik_prior_checkbox = QCheckBox('CiK context prior')
+        self.cik_prior_checkbox.setChecked(False)
+        self.cik_prior_checkbox.toggled.connect(
+            lambda checked: [self._on_cik_prior_toggled(checked),
+                             self._update_solver_summary()])
+        cik_row.addWidget(self.cik_prior_checkbox)
+        cik_row.addStretch()
+        cik_row.addWidget(QLabel('λ:'))
+        self.cik_lambda_spin = QtWidgets.QDoubleSpinBox()
+        self.cik_lambda_spin.setRange(0.0, 100.0)
+        self.cik_lambda_spin.setDecimals(2)
+        self.cik_lambda_spin.setSingleStep(0.1)
+        self.cik_lambda_spin.setValue(1.0)
+        self.cik_lambda_spin.setToolTip('Prior weight λ: minimizes χ² − 2λ·ln p(M|C).')
+        self.cik_lambda_spin.valueChanged.connect(lambda _v: self._update_solver_summary())
+        cik_row.addWidget(self.cik_lambda_spin)
+        pv.addLayout(cik_row)
 
-        # Parallel cube-fit worker count (1 = serial). Default CPU-1.
-        row2.addWidget(QLabel('Cores:'))
+        cores_row = QHBoxLayout()
+        cores_row.setContentsMargins(0, 0, 0, 0)
+        cores_row.addWidget(QLabel('Parallel worker cores:'))
+        cores_row.addStretch()
         self._cores_spin = QtWidgets.QSpinBox()
         _ncpu = os.cpu_count() or 2
         self._cores_spin.setRange(1, max(1, _ncpu))
-        self._cores_spin.setValue(max(1, _ncpu - 1))
-        self._cores_spin.setFixedHeight(ui_px(28))
-        self._cores_spin.setToolTip(
-            'Worker processes for "Fit Cube" (1 = serial). Each spaxel\'s full\n'
-            'model fit (continuum + lines across all regions) runs on its own\n'
-            f'core. This machine reports {_ncpu} cores.')
-        row2.addWidget(self._cores_spin)
+        self._cores_spin.setValue(min(max(1, _ncpu), HyperCube_fit.default_workers()))
+        self._cores_spin.setToolTip(f'Worker processes for Fit Cube (1 = serial; machine reports {_ncpu} cores).')
+        self._cores_spin.valueChanged.connect(lambda _v: self._update_solver_summary())
+        cores_row.addWidget(self._cores_spin)
+        pv.addLayout(cores_row)
 
-        row2.addWidget(_vsep())
+        self._refresh_cik_prior_control()
+        self._update_solver_summary()
 
-        # ── + Spectral Region ───────────────────────────────────────────────
-        self.add_region_button = QPushButton('+ Region')
-        self.add_region_button.setFixedHeight(ui_px(28))
-        if self._edit_mode():
-            self.add_region_button.setEnabled(False)
-            self.add_region_button.setToolTip('Disabled while editing a single spaxel (schema is locked)')
+    def _show_fit_options_popup(self):
+        self._refresh_cik_prior_control()
+        self._fit_options_popup.adjustSize()
+        pos = self.fit_options_button.mapToGlobal(self.fit_options_button.rect().bottomLeft())
+        scr = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
+        if scr is not None:
+            g = scr.availableGeometry()
+            pos.setX(min(max(pos.x(), g.left()), max(g.left(), g.right() + 1 - self._fit_options_popup.width())))
+            pos.setY(min(max(pos.y(), g.top()), max(g.top(), g.bottom() + 1 - self._fit_options_popup.height())))
+        self._fit_options_popup.move(pos)
+        self._fit_options_popup.show()
+
+    def _show_add_region_menu(self):
+        menu = QMenu(self.viewer_window)
+        a_blank = menu.addAction('Add Blank Spectral Region')
+        a_blank.setEnabled(not self._edit_mode())
+        a_blank.triggered.connect(self._on_add_region_button_click)
+        a_stel = menu.addAction('Fit Stellar Continuum (pPXF)…')
+        a_stel.triggered.connect(self.open_stellar_templates)
+        menu.addSeparator()
+        a_tpl = menu.addAction('Load Rest-Frame Template…')
+        a_tpl.setEnabled(not self._edit_mode())
+        a_tpl.triggered.connect(self.load_template)
+        menu.exec_(self.add_region_menu_btn.mapToGlobal(self.add_region_menu_btn.rect().bottomLeft()))
+
+    def _update_solver_summary(self):
+        parts = []
+        if getattr(self, 'sequential_fit_checkbox', None) and self.sequential_fit_checkbox.isChecked():
+            parts.append('Seq')
+        if getattr(self, 'velocity_seed_checkbox', None) and self.velocity_seed_checkbox.isChecked():
+            parts.append('V-seed')
+        if getattr(self, 'cik_prior_checkbox', None) and self.cik_prior_checkbox.isChecked():
+            parts.append(f'CiK λ={self.cik_lambda_spin.value():g}')
+        parts.append(f'{self._fit_worker_count()}c')
+        if getattr(self, '_solver_summary_btn', None) is not None:
+            self._solver_summary_btn.setText(' · '.join(parts))
+
+    def _refresh_fit_action_bar(self):
+        """Sync button enablement and edit-mode controls without rebuilding the bar."""
+        self.sync_obs_buttons()
+        ed = self._edit_mode()
+        self.add_region_button.setEnabled(not ed)
+        self.add_region_button.setToolTip(
+            'Disabled while editing a single spaxel (schema is locked)' if ed else
+            'Add a new blank spectral region (or draw on the spectrum with D / S / P)')
+        self.smart_constraints_button.setEnabled(not ed)
+        self.smart_constraints_button.setToolTip(
+            'Disabled while editing a single spaxel (schema is locked)' if ed else
+            'Auto-assign kinematic groups, doublet ratios, and parameter bounds')
+        self.clear_spaxel_fit_button.setVisible(not ed)
+        self.cancel_edit_button.setVisible(ed)
+        self.cancel_edit_button.setEnabled(ed)
+        if ed and getattr(self.viewer_window, '_edit_spaxel', None) is not None:
+            ex, ey = self.viewer_window._edit_spaxel
+            self.cancel_edit_button.setText(f'Cancel Edit ({ex},{ey})')
         else:
-            self.add_region_button.setToolTip(
-                'Add a new blank spectral region.\n'
-                'You can also draw a continuum with the D key.'
-            )
-            self.add_region_button.clicked.connect(self._on_add_region_button_click)
-        row2.addWidget(self.add_region_button)
-        row2.addStretch()
-        vbox.addLayout(row2)
+            self.cancel_edit_button.setText('Cancel Edit')
+        self._update_solver_summary()
+        self._update_agnpipe_button()
 
-        # ── Row 3: Save / load (fits & sessions) ────────────────────────────
-        row3 = _new_row()
-        row3.addWidget(_cat_label('Output:'))
+    def _rebuild_region_cards_only(self):
+        """Rebuild Spectral Region cards in-place without disturbing spectrum artists."""
+        self.buttons_dict.clear()
+        for i in reversed(range(self.scroll_layout.count())):
+            widget = self.scroll_layout.itemAt(i).widget()
+            if isinstance(widget, QFrame):
+                self.scroll_layout.removeWidget(widget)
+                widget.deleteLater()
+        if len(df_cont) == 0:
+            return
+        for ID in np.unique(df_cont['region_ID']):
+            ID = int(np.int64(ID))
+            self.add_spectral_frame(f'Spectral Region {ID + 1}', df_cont, df, ID, addframe=False)
+        # Re-populate displayed fitted parameter text if a fit exists for the active spaxel
+        if isinstance(df_fit, pd.DataFrame) and len(df_fit) > 0:
+            vw = self.viewer_window
+            if vw.current_spaxel is not None:
+                cx, cy = int(vw.current_spaxel[0]), int(vw.current_spaxel[1])
+            else:
+                cx, cy = int(df_fit.iloc[0]['spaxel_x']), int(df_fit.iloc[0]['spaxel_y'])
+            sp_rows = df_fit[(df_fit['spaxel_x'] == cx) & (df_fit['spaxel_y'] == cy)]
+            for _, frow in sp_rows.iterrows():
+                rid = np.int64(frow['region_ID'])
+                lid = np.int64(frow['LineID'])
+                _map = {
+                    f'{lid}~Amp_fit':      frow.get('amp_fit', np.nan),
+                    f'{lid}~Centroid_fit': frow.get('cen_fit', np.nan),
+                    f'{lid}~v_fit':        frow.get('vel_fit', np.nan),
+                    f'{lid}~Sigma_fit':    sigma_wl_to_kms(frow.get('sigma_fit', np.nan),
+                                                           frow.get('cen_fit', np.nan)),
+                }
+                for btn_name, val in _map.items():
+                    btn = self.buttons_dict.get((rid, btn_name))
+                    if btn is not None:
+                        try:
+                            fval = float(val)
+                            txt = f"{fval:.4g}" if np.isfinite(fval) else "—"
+                        except (TypeError, ValueError):
+                            txt = "—"
+                        btn.setText(txt)
 
-        self.save_cube_fit_button        = QPushButton('Save Fit (CSV)')
-        self.save_cube_fit_fitsfile_button = QPushButton('Save Fit (FITS)')
-        self.load_cube_fit_button        = QPushButton('Load Fit')
-        self.save_session_button         = QPushButton('Save Session')
-        self.load_session_button         = QPushButton('Load Session')
-        self.save_template_button        = QPushButton('Save Template')
-        self.load_template_button        = QPushButton('Load Template')
+    def set_show_param_bounds(self, on):
+        """Show or hide the 6 min/max bound columns across all Spectral Region cards."""
+        new_val = bool(on)
+        if getattr(self, '_show_param_bounds', False) == new_val:
+            return
+        self._show_param_bounds = new_val
+        if getattr(self, 'bounds_toggle_btn', None) is not None:
+            self.bounds_toggle_btn.blockSignals(True)
+            self.bounds_toggle_btn.setChecked(new_val)
+            self.bounds_toggle_btn.blockSignals(False)
+        act = getattr(self.viewer_window, '_act_show_bounds', None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(new_val)
+            act.blockSignals(False)
+        self._rebuild_region_cards_only()
 
-        self.save_cube_fit_button.clicked.connect(partial(self.save_cube_fit))
-        self.save_cube_fit_fitsfile_button.clicked.connect(partial(self.save_fit_result_fitsfile))
-        self.load_cube_fit_button.clicked.connect(partial(self.load_cube_fit))
-        self.save_session_button.clicked.connect(lambda: self.viewer_window.save_session())
-        self.load_session_button.clicked.connect(lambda: self.viewer_window.load_session())
-        self.save_session_button.setToolTip('Save the entire tool state (cube, fits, display, background) to a .hcsession file')
-        self.load_session_button.setToolTip('Restore a previously saved .hcsession and resume where you left off')
-        self.save_template_button.clicked.connect(partial(self.save_template))
-        self.load_template_button.clicked.connect(partial(self.load_template))
-        self.save_template_button.setToolTip(
-            'Save this model as a rest-frame template (.hct.csv) — rest wavelengths, '
-            'velocity offsets and intrinsic dispersions, so it applies to any galaxy')
-        self.load_template_button.setToolTip(
-            'Apply a rest-frame template to the cube that is open, placing its lines '
-            "at this galaxy's redshift and this instrument's resolution")
-
-        for btn in [self.save_cube_fit_button, self.save_cube_fit_fitsfile_button,
-                    self.load_cube_fit_button, self.save_session_button,
-                    self.load_session_button, self.save_template_button,
-                    self.load_template_button]:
-            btn.setFixedHeight(ui_px(28))
-            row3.addWidget(btn)
-        row3.addStretch()
-        vbox.addLayout(row3)
-
-        self.outer_scroll_layout.insertWidget(0, frame)  # toolbar always at top
+    def _build_obs_and_fit_toolbar(self, df_obs):
+        """Refresh the pinned Fit Action Strip and Viewer Bar metadata pills."""
+        self._refresh_fit_action_bar()
 
     def add_spaxel_info_frame(self, title_text, df_cont, df, df_obs):
-        """Legacy wrapper — calls the new compact toolbar builder."""
-        self._build_obs_and_fit_toolbar(df_obs)
+        """Refresh the pinned Fit Action Strip (legacy entry point kept for callers)."""
+        self._refresh_fit_action_bar()
 
     def _on_add_region_button_click(self):
         """Manually add a new blank spectral region panel without drawing on the spectrum.
@@ -9242,6 +10234,71 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         h = int(avail.height() * 0.7) if avail is not None else ui_px(600)
         d.resize(w, max(ui_px(260), min(h, ui_px(760))))
         d.exec_()
+
+    def open_neighbor_average_dialog(self):
+        """S/N-weighted neighbour average of the ordinary fits (HyperCube_NeighborAverage)."""
+        global df_fit
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox,
+                                     QDoubleSpinBox, QDialogButtonBox, QMessageBox)
+        import HyperCube_NeighborAverage as hcna
+        if not isinstance(df_fit, pd.DataFrame) or len(df_fit) == 0:
+            QMessageBox.information(self, 'Neighbour Average', 'No fitted spaxels found. Run Fit Cube first.')
+            return
+        applied = hcna.is_applied(df_fit)
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Neighbour Average')
+        lay = QVBoxLayout(dlg)
+        info = QLabel(
+            'Each spaxel\'s value becomes  (w₀p₀ + k·Σwᵢpᵢ) / (w₀ + k·Σwᵢ)  over itself and its 8\n'
+            'neighbours (same line), with w = (S/N)² from the fitted amplitude and the fit\'s noise.\n'
+            'k = 0 is the ordinary fit. Larger k borrows more: faint spaxels gain accuracy, but\n'
+            'errors become correlated between neighbours and fine structure is blurred.\n'
+            'Originals are kept (columns *_ordinary); Revert restores them exactly.\n'
+            'Run Rectify first if you use both.')
+        lay.addWidget(info)
+        row = QHBoxLayout(); row.addWidget(QLabel('Neighbour weight k:'))
+        kspin = QDoubleSpinBox(); kspin.setRange(0.0, 1.0); kspin.setDecimals(2); kspin.setSingleStep(0.05)
+        kspin.setValue(float(df_fit['nbavg_k'].iloc[0]) if applied else 0.1)
+        row.addWidget(kspin); lay.addLayout(row)
+        boxes = {}
+        for key, label, default in (('velocity', 'Velocity (and centroid)', True),
+                                    ('sigma', 'σ (line width)', True),
+                                    ('amplitude', 'Amplitude (blurs flux maps)', False)):
+            cb = QCheckBox(label)
+            cb.setChecked(default if not applied else key in str(df_fit['nbavg_params'].iloc[0]))
+            boxes[key] = cb; lay.addWidget(cb)
+        status = QLabel(f"Currently applied: k = {float(df_fit['nbavg_k'].iloc[0]):g} "
+                        f"({df_fit['nbavg_params'].iloc[0]})" if applied else 'Currently: ordinary fits.')
+        lay.addWidget(status)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText('Apply')
+        revert_btn = bb.addButton('Revert to ordinary fits', QDialogButtonBox.ResetRole)
+        revert_btn.setEnabled(applied)
+        lay.addWidget(bb)
+        bb.rejected.connect(dlg.reject)
+        bb.accepted.connect(dlg.accept)
+        result = {'action': None}
+        revert_btn.clicked.connect(lambda: (result.update(action='revert'), dlg.accept()))
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        try:
+            if result['action'] == 'revert':
+                df_fit = hcna.revert(df_fit)
+                msg = 'Neighbour average reverted: the ordinary fits are back.'
+            else:
+                params = tuple(k for k, cb in boxes.items() if cb.isChecked())
+                if not params:
+                    return
+                df_fit = hcna.apply(df_fit, k=kspin.value(), params=params)
+                fr = pd.to_numeric(df_fit['nbavg_self_frac'], errors='coerce')
+                msg = (f'Neighbour average applied (k = {kspin.value():g}; {"+".join(params)}). '
+                       f'Median share of each value from the spaxel itself: {np.nanmedian(fr):.0%}. '
+                       'Re-open a parameter map to see it.')
+        except Exception as e:
+            QMessageBox.warning(self, 'Neighbour Average', f'Failed: {e}')
+            return
+        print(msg)
+        QMessageBox.information(self, 'Neighbour Average', msg)
 
     def fix_fits(self):
         global df_fit
@@ -11634,64 +12691,185 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         file_path, _ = QFileDialog.getSaveFileName(self, "Save File", "", "CSV Files (*.csv);;All Files (*)", options=options)
         
         if file_path:
-            with open(file_path, 'w', newline='') as file:
-                writer = csv.writer(file)
-    
-                # Write df_obs (Observation information)
-                writer.writerow(df_obs.columns)  # Header for df_obs
-                writer.writerows(df_obs.values)  # Data for df_obs
-    
-                # Insert an empty row to separate the sections
-                writer.writerow([])
-                
-                # Self-sky provenance rides in the units block so a corrected
-                # cube's fit can never be mistaken for an uncorrected one.
-                _ss = selfsky_provenance()
-                writer.writerow(['wavelength scale factor', 'flux scale factor',
-                                 'flux unit', 'wavelength unit', 'velocity unit']
-                                + list(_ss.keys()))
-
-                writer.writerow([self.viewer_window.WLscalefactor,
-                                 self.viewer_window.fluxscalefactor,
-                                 flux_unit_str(), 'Angstrom', 'km/s']
-                                + list(_ss.values()))
-    
-                # Insert an empty row to separate the sections
-                writer.writerow([])
-                
-                # Write df_cont (continuum information)
-                _cont_out = to_export_units(df_cont)
-                writer.writerow(_cont_out.columns)  # Header for df_cont
-                writer.writerows(_cont_out.values)  # Data for df_cont
-    
-                # Insert an empty row for separation
-                writer.writerow([])
-    
-                # Write df (line information); σ in km/s, units in the names
-                _df_out = to_export_units(df)
-                writer.writerow(_df_out.columns)  # Header for df
-                writer.writerows(_df_out.values)  # Data for df
-
-                # Insert an empty row for separation
-                writer.writerow([])
-
-                # Write df_fit (Fitting results); σ in km/s, units in the names
-                _fit_out = to_export_units(df_fit)
-                writer.writerow(_fit_out.columns)  # Header for df_fit
-                writer.writerows(_fit_out.values)  # Data for df_fit
-
-                # Write df_stellar (per-spaxel stellar kinematics), if any. This
-                # extra section is optional; older loaders simply ignore it.
-                if isinstance(df_stellar, pd.DataFrame) and len(df_stellar) > 0:
-                    _stel_out = to_export_units(df_stellar)
-                    writer.writerow([])
-                    writer.writerow(_stel_out.columns)
-                    writer.writerows(_stel_out.values)
-
+            self.write_cube_fit_csv(file_path)
             print(f"CSV File saved: {file_path}")
+
+    def write_cube_fit_csv(self, file_path):
+        """Write the five-section fit CSV (Save Fit (CSV) and Open in AGNPipe share it)."""
+        global df, df_cont, df_obs, df_fit, df_stellar
+        with open(file_path, 'w', newline='') as file:
+            writer = csv.writer(file)
+
+            # Write df_obs (Observation information)
+            writer.writerow(df_obs.columns)  # Header for df_obs
+            writer.writerows(df_obs.values)  # Data for df_obs
+
+            # Insert an empty row to separate the sections
+            writer.writerow([])
+            
+            # Self-sky provenance rides in the units block so a corrected
+            # cube's fit can never be mistaken for an uncorrected one.
+            _ss = selfsky_provenance()
+            writer.writerow(['wavelength scale factor', 'flux scale factor',
+                             'flux unit', 'wavelength unit', 'velocity unit']
+                            + list(_ss.keys()))
+
+            writer.writerow([self.viewer_window.WLscalefactor,
+                             self.viewer_window.fluxscalefactor,
+                             flux_unit_str(), 'Angstrom', 'km/s']
+                            + list(_ss.values()))
+
+            # Insert an empty row to separate the sections
+            writer.writerow([])
+            
+            # Write df_cont (continuum information)
+            _cont_out = to_export_units(df_cont)
+            writer.writerow(_cont_out.columns)  # Header for df_cont
+            writer.writerows(_cont_out.values)  # Data for df_cont
+
+            # Insert an empty row for separation
+            writer.writerow([])
+
+            # Write df (line information); σ in km/s, units in the names
+            _df_out = to_export_units(df)
+            writer.writerow(_df_out.columns)  # Header for df
+            writer.writerows(_df_out.values)  # Data for df
+
+            # Insert an empty row for separation
+            writer.writerow([])
+
+            # Write df_fit (Fitting results); σ in km/s, units in the names
+            _fit_out = to_export_units(df_fit)
+            writer.writerow(_fit_out.columns)  # Header for df_fit
+            writer.writerows(_fit_out.values)  # Data for df_fit
+
+            # Write df_stellar (per-spaxel stellar kinematics), if any. This
+            # extra section is optional; older loaders simply ignore it.
+            if isinstance(df_stellar, pd.DataFrame) and len(df_stellar) > 0:
+                _stel_out = to_export_units(df_stellar)
+                writer.writerow([])
+                writer.writerow(_stel_out.columns)
+                writer.writerows(_stel_out.values)
+
             
             
         
+    def _update_agnpipe_button(self):
+        """Sync fit-dependent menu/toolbar actions whenever df_fit changes."""
+        has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
+        btn = getattr(self, 'open_agnpipe_button', None)
+        if btn is not None:
+            btn.setEnabled(has_fit)
+        vw = getattr(self, 'viewer_window', None)
+        if vw is not None:
+            for attr in ('_act_open_agnpipe', '_act_save_fit_csv', '_act_save_fit_fits'):
+                act = getattr(vw, attr, None)
+                if act is not None:
+                    act.setEnabled(has_fit)
+
+    def open_in_agnpipe(self):
+        """Write the fit CSV + an agnpipe config beside the cube and open agnpipe on it.
+
+        The config is agnpipe's own config.yaml with this source's values filled
+        in (HyperCube_AGNPipe). Geometry is confirmed in a dialog first; for a
+        CiK mock cube the generator's true geometry is prefilled.
+        """
+        global df, df_cont, df_obs, df_fit
+        import subprocess
+        from PyQt5.QtWidgets import QDialogButtonBox, QDoubleSpinBox, QFormLayout
+        import HyperCube_AGNPipe as hca
+        if not (isinstance(df_fit, pd.DataFrame) and len(df_fit) > 0):
+            QMessageBox.information(self, 'Open in AGNPipe', 'Fit the cube (or load a fit) first.')
+            return
+        try:
+            import kcwi_outflow  # noqa: F401  (agnpipe must be importable by this Python)
+        except ImportError:
+            QMessageBox.warning(self, 'Open in AGNPipe',
+                                f'agnpipe (kcwi_outflow) is not installed for\n{sys.executable}\n\n'
+                                'Install it with:  pip install -e agnpipe')
+            return
+        multi = hca.multi_component_lines(df)
+        if multi:
+            answer = QMessageBox.question(
+                self, 'Open in AGNPipe',
+                'agnpipe reads ONE component per line, but these lines share a rest '
+                'wavelength with another line in the model:\n\n  ' + ', '.join(multi) +
+                '\n\nagnpipe would pick one of each pair by name. Continue anyway?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+
+        vw = self.viewer_window
+        cube_path = getattr(vw, 'fits_path', None)
+        cube_path = cube_path if cube_path and os.path.exists(cube_path) else None
+        mock = hca.mock_geometry(cube_path) if cube_path else None
+        name = str(df_obs.loc[0, 'sourcename']).strip() if len(df_obs) else ''
+        if mock and (not name or name.lower() == 'nan'):
+            name = mock['name']
+        if mock:
+            nucleus, inc, pa, kpp = mock['nucleus'], mock['inclination_deg'], mock['pa_deg'], mock['kpc_per_pix']
+        else:
+            nucleus = hca.nucleus_from_cube(FITS_DATA) if FITS_DATA is not None else (0., 0.)
+            inc, pa, kpp = 45.0, 0.0, None
+        stellar_region = hca.stellar_region_index(df_cont)
+
+        # ── confirm the geometry (agnpipe cannot read it from the cube) ──
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Open in AGNPipe')
+        form = QFormLayout(dlg)
+        note = QLabel(('CiK mock cube: true geometry and scale from the generator.' if mock else
+                       'Nucleus = white-light peak. Inclination / PA are not in the cube: set them.')
+                      + ('' if stellar_region is not None else
+                         '\nNo stellar continuum in this fit: agnpipe rotation model set to "none".'))
+        note.setWordWrap(True)
+        form.addRow(note)
+        def _spin(value, lo, hi, step, tip):
+            w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(2); w.setSingleStep(step)
+            w.setValue(float(value)); w.setToolTip(tip); return w
+        ny, nx = (FITS_DATA.shape[-2:] if FITS_DATA is not None else (10000, 10000))
+        sx = _spin(nucleus[0], -1, nx, 0.5, '0-based spaxel x (column) of the nucleus')
+        sy = _spin(nucleus[1], -1, ny, 0.5, '0-based spaxel y (row) of the nucleus')
+        si = _spin(inc, 0, 90, 1, 'Disk inclination for deprojected radii (0 = face-on)')
+        sp_ = _spin(pa, 0, 180, 1, 'Disk major-axis PA, degrees counter-clockwise from +x (agnpipe convention)')
+        skpc = QLineEdit('' if kpp is None else f'{kpp:.6g}')
+        skpc.setPlaceholderText('blank = from cosmology, z and the WCS')
+        skpc.setToolTip('kpc per spaxel override; leave blank for real cubes')
+        pin = QCheckBox('Pin kinemetry to this inclination / PA')
+        pin.setChecked(bool(mock))
+        pin.setEnabled(stellar_region is not None)
+        form.addRow('Nucleus x [spaxel]', sx)
+        form.addRow('Nucleus y [spaxel]', sy)
+        form.addRow('Inclination [deg]', si)
+        form.addRow('PA [deg, CCW from +x]', sp_)
+        form.addRow('kpc / spaxel', skpc)
+        form.addRow(pin)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        try:
+            kpp_txt = skpc.text().strip()
+            kpp_val = float(kpp_txt) if kpp_txt else None
+            z = _safe_float(df_obs.loc[0, 'redshift']) if len(df_obs) else np.nan
+            R = _safe_float(df_obs.loc[0, 'resolvingpower']) if len(df_obs) else np.nan
+            cfg = hca.build_config(name=name or 'source', csv_path='.', z=z, resolving_power=R,
+                                   nucleus=(sx.value(), sy.value()), inclination_deg=si.value(),
+                                   pa_deg=sp_.value(), kpc_per_pix=kpp_val,
+                                   stellar_region=stellar_region,
+                                   pin_kinemetry=pin.isChecked() and stellar_region is not None)
+            csv_path, cfg_path = hca.handoff_paths(cube_path, name)
+            cfg['source']['csv'] = str(csv_path.resolve())
+            hca.validate_with_agnpipe(cfg)
+            self.write_cube_fit_csv(str(csv_path))
+            cfg_path = hca.write_config(cfg, cfg_path)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, 'Open in AGNPipe', str(exc))
+            return
+        subprocess.Popen(hca.launch_command(cfg_path, sys.executable), cwd=str(cfg_path.parent))
+        print(f'AGNPipe: wrote {csv_path}\n         and {cfg_path}; launching agnpipe.')
+        self.statusBar().showMessage(f'Opened agnpipe on {cfg_path.name}', 8000)
+
     def load_cube_fit(self):
         global df, df_cont, df_fit, df_obs, viewing_fit, df_stellar
         """Open a CSV file and load it into the dataframes"""
@@ -11859,6 +13037,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         (defaults to the first fitted spaxel for backward compatibility).
         """
         global df, df_cont, df_fit, df_obs, viewing_fit
+        self._update_agnpipe_button()
+        self.buttons_dict.clear()
         # Clear existing frames
         for i in reversed(range(self.scroll_layout.count())):  # reverse to avoid index shift
             widget = self.scroll_layout.itemAt(i).widget()
@@ -12045,7 +13225,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             print(f"QA-metrics warning: {type(e).__name__}: {e}")
         return out
 
-    def fit_spaxel(self, z, max_nfev=256, params_to_use=None):
+    def fit_spaxel(self, z, max_nfev=256, params_to_use=None, prior=None):
         """Serial single-spaxel fit. Thin wrapper around the shared, Qt-free
         kernel HyperCube_fit.fit_one_spaxel so the serial and parallel ("Fit
         Cube") paths produce identical results. Appends result rows to the
@@ -12083,7 +13263,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             spectrum, stellar_baseline, wavelengths, params_to_use,
             piecewise_model, df, df_cont, z, max_nfev,
             getattr(self, '_sequential_fit', False), (cx, cy), _ra, _dec,
-            stellar_kin, sigma_at_spaxel(cx, cy), noise_source_label())
+            stellar_kin, sigma_at_spaxel(cx, cy), noise_source_label(), prior=prior)
         fit_results.extend(rows)
 
 
@@ -12405,6 +13585,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         vw._load_spaxel_model(cx, cy)
         if getattr(vw, '_edited_overlay_on', False):
             vw._draw_edited_overlay()
+        if getattr(vw, '_prior_overlay_on', False):
+            vw._draw_prior_overlay()
         print(f"Reverted edit for spaxel ({cx},{cy}).")
 
     def clear_all_fits(self):
@@ -13181,15 +14363,91 @@ class FitParamsWindow(QtWidgets.QMainWindow):
     def _fit_worker_count(self):
         """Number of parallel fit-worker processes (1 = serial). Reads the
         'Cores' spinbox if present, else defaults to CPU-1."""
-        default = max(1, (os.cpu_count() or 2) - 1)
+        default = HyperCube_fit.default_workers()
         spin = getattr(self, '_cores_spin', None)
         try:
             return int(spin.value()) if spin is not None else default
         except Exception:
             return default
 
+    # ── CiK learned prior (HyperCube_prior; CiK_Spec §8) ───────────────────
+    def _refresh_cik_prior_control(self):
+        """Grey the CiK control unless torch + a bundle are present; tooltip says which."""
+        import HyperCube_prior
+        ok, why = HyperCube_prior.available()
+        man = None
+        if ok and (HyperCube_prior.DEFAULT_BUNDLE/'manifest.json').exists():
+            import json as _json
+            man = _json.loads((HyperCube_prior.DEFAULT_BUNDLE/'manifest.json').read_text())
+        elif ok:
+            why = f'No CiK model bundle at {HyperCube_prior.DEFAULT_BUNDLE}'
+        enabled = ok and man is not None
+        self.cik_prior_checkbox.setEnabled(enabled)
+        self.cik_lambda_spin.setEnabled(enabled)
+        if not enabled:
+            self.cik_prior_checkbox.setToolTip(why)
+            return
+        gates = man.get('gates') or {}
+        verdicts = ', '.join(f"{k}: {v['verdict']}" for k, v in gates.items()) or 'not run'
+        self.cik_prior_checkbox.setToolTip(
+            f"CiK learned context prior — EXPERIMENTAL ({man['regime']} v{man['version']}).\n"
+            f"Adds −2λ·ln p(M(θ)|C) to every cube fit: a spectrum prior conditioned on each\n"
+            f"spaxel's neighbourhood. Encodes the cube once before fitting.\n"
+            f"Needs fit windows covering rest {man['basis']['start_A']:.0f}–{man['basis']['stop_A']:.0f} Å and a noise model.\n"
+            f"Release gate: {verdicts} (same-generator held-out cubes; not yet a release).")
+
+    def _on_cik_prior_toggled(self, checked):
+        if not checked:
+            return
+        import HyperCube_prior
+        try:
+            HyperCube_prior.load_bundle()  # runs the bundle's self-test once
+        except Exception as e:
+            QMessageBox.warning(self, 'CiK prior', f'The CiK prior cannot be used:\n{e}')
+            self.cik_prior_checkbox.setChecked(False)
+
+    def _cik_prior_spec(self, z, status_label, params=None, gated=None):
+        """Encode the cube (once per fit) and return the kernel's prior spec, or None.
+
+        Bundles whose context includes the neighbours' fits first run an ordinary
+        (prior-off) fit of the gated spaxels; that pass is only used as context."""
+        if not (getattr(self, 'cik_prior_checkbox', None) and self.cik_prior_checkbox.isChecked()):
+            return None
+        if self.viewer_window.is_1d_spectrum:
+            return None
+        from PyQt5.QtWidgets import QApplication
+        import HyperCube_prior
+        bundle = HyperCube_prior.load_bundle()
+        R = resolving_power_for_templates()
+        windows = [(float(r['x1']), float(r['x2'])) for _, r in df_cont.iterrows()]
+        def _progress(done, tot):
+            status_label.setText(f'Encoding cube context… {done} / {tot}')
+            QApplication.processEvents()
+        first = None
+        if bundle.needs_first_pass and params is not None and gated:
+            status_label.setText(f'CiK: ordinary first pass of {len(gated)} spaxels (context)…')
+            QApplication.processEvents()
+            xs = np.array([ij[0] for ij in gated]); ys = np.array([ij[1] for ij in gated])
+            err = ERROR_CUBE if (ERROR_CUBE is not None and ERROR_CUBE.shape == FITS_DATA.shape) else None
+            first, _ = HyperCube_fit.run_pool(
+                cube=FITS_DATA, wavelengths=wavelengths, params=params,
+                df=df.drop(columns=['curveactor'], errors='ignore').copy(),
+                df_cont=df_cont.drop(columns=['lineactor'], errors='ignore').copy(),
+                z=z, R=R, gated=gated, radec=(np.zeros(len(gated)), np.zeros(len(gated))),
+                n_workers=max(1, self._fit_worker_count()), err_cube=err,
+                sigma_label=(noise_source_label() if err is not None else None),
+                sequential=bool(getattr(self, '_sequential_fit', False)), max_nfev=512)
+        cmap = bundle.encode_cube(FITS_DATA, wavelengths, z, R, progress=_progress, first_pass=first)
+        spec = bundle.prior_spec(cmap, wavelengths, z, R, lam=self.cik_lambda_spin.value(),
+                                 windows=windows)
+        self._cik_context_map = cmap
+        n_ood = int(cmap.ood.sum())
+        print(f'CiK prior {bundle.version}: λ={spec["lam"]:g}, context encoded for '
+              f'{cmap.C.shape[0]*cmap.C.shape[1]} spaxels, {n_ood} flagged out-of-distribution')
+        return spec
+
     def _fit_cube_serial(self, gated, params, z, progress_bar, status_label, total,
-                         seed_vel=None):
+                         seed_vel=None, prior_spec=None):
         """Serial per-spaxel fit over `gated` spaxels (the fallback path and the
         correctness oracle). Returns the list of stellar-kinematics rows; line
         rows are appended to the global fit_results by fit_spaxel.
@@ -13212,7 +14470,11 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             _p = params
             if seed_vel is not None and np.isfinite(seed_vel[k]) and seed_vel[k] != 0.0:
                 _p = HyperCube_fit.shift_line_centroids(params, seed_vel[k])
-            self.fit_spaxel(z, max_nfev=512, params_to_use=_p)
+            _prior = None
+            if prior_spec is not None:
+                import HyperCube_prior
+                _prior = HyperCube_prior.spaxel_prior(prior_spec, i, j)
+            self.fit_spaxel(z, max_nfev=512, params_to_use=_p, prior=_prior)
             done += 1
             progress_bar.setValue(done)
             status_label.setText(f"Fitting spaxel {done} / {total}")
@@ -13222,7 +14484,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         return _stellar_rows
 
     def _fit_cube_parallel(self, gated, params, z, n_regions, n_lines, n_workers,
-                           progress_bar, status_label, total, seed_vel=None):
+                           progress_bar, status_label, total, seed_vel=None, prior_spec=None):
         """Fit `gated` spaxels across `n_workers` processes. Line rows are
         appended to the global fit_results; returns the stellar-kinematics rows.
 
@@ -13271,7 +14533,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             sequential=bool(getattr(self, '_sequential_fit', False)),
             max_nfev=512, stellar_specs=stellar_specs, stellar_mask=stellar_mask,
             progress_cb=_progress, is_cancelled=lambda: self._fit_cancelled,
-            seed_vel=seed_vel)
+            seed_vel=seed_vel, prior_spec=prior_spec)
         fit_results.extend(line_rows)
         return _stellar_rows
 
@@ -13553,6 +14815,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         spaxel_overrides[(cx, cy)] = {'df_cont': ov_cont, 'df': ov_df}
         if getattr(vw, '_edited_overlay_on', False):
             vw._draw_edited_overlay()
+        if getattr(vw, '_prior_overlay_on', False):
+            vw._draw_prior_overlay()
 
         # Exit edit mode (re-enables structure controls); the override persists.
         if getattr(vw, '_edit_spaxel', None) is not None:
@@ -13937,12 +15201,21 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                     and not self.viewer_window.is_1d_spectrum):
                 seed_vel = self._velocity_seeds(gated, params, z, status_label)
 
+            try:
+                prior_spec = self._cik_prior_spec(z, status_label, params=params, gated=gated)
+            except Exception as e:
+                QMessageBox.warning(self, 'CiK prior',
+                                    f'The CiK prior cannot score this fit, so the cube was not fitted:\n{e}\n\n'
+                                    'Untick "CiK prior" to fit without it.')
+                return
+
             if (n_workers > 1 and len(gated) > 1
                     and not self.viewer_window.is_1d_spectrum):
                 try:
                     _stellar_rows = self._fit_cube_parallel(
                         gated, params, z, Nregions, Nlines, n_workers,
-                        progress_bar, status_label, total, seed_vel=seed_vel)
+                        progress_bar, status_label, total, seed_vel=seed_vel,
+                        prior_spec=prior_spec)
                 except Exception as e:
                     import traceback
                     traceback.print_exc()
@@ -13951,11 +15224,11 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                     fit_results.clear()
                     _stellar_rows = self._fit_cube_serial(
                         gated, params, z, progress_bar, status_label, total,
-                        seed_vel=seed_vel)
+                        seed_vel=seed_vel, prior_spec=prior_spec)
             else:
                 _stellar_rows = self._fit_cube_serial(
                     gated, params, z, progress_bar, status_label, total,
-                    seed_vel=seed_vel)
+                    seed_vel=seed_vel, prior_spec=prior_spec)
 
             if _has_stellar:
                 df_stellar = pd.DataFrame(_stellar_rows)
@@ -14016,6 +15289,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
         # Any fit map on screen is now stale — re-render it from the new df_fit.
         self.refresh_displayed_map()
+        self._update_agnpipe_button()
 
         print("Fitting complete for entire cube.")
 
@@ -14059,27 +15333,56 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             _df_cont = _g['df_cont']
             _df      = _g['df']
 
-        # ── Outer frame ─────────────────────────────────────────────────────
+        # ── Collapsible Accordion Region Card ───────────────────────────────
         frame = QFrame()
-        frame.setFrameShape(QFrame.StyledPanel)
-        frame.setFrameShadow(QFrame.Raised)
+        frame.setProperty("cardRole", "region")
         frame.setObjectName(f"frame_{ID}")
+        frame._region_id = int(ID)
         frame.setMinimumWidth(ui_px(0))
         frame.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
 
         frame_layout = QVBoxLayout(frame)
         frame_layout.setSpacing(4)
-        frame_layout.setContentsMargins(6, 6, 6, 6)
+        frame_layout.setContentsMargins(8, 6, 8, 6)
 
-        # ── Title bar ───────────────────────────────────────────────────────
+        is_collapsed = int(ID) in getattr(self, '_collapsed_regions', set())
+
+        # ── Accordion Header Row ────────────────────────────────────────────
         title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(6)
+
+        fold_btn = QPushButton("▸" if is_collapsed else "▾")
+        fold_btn.setProperty("cellRole", "hud")
+        fold_btn.setFixedSize(ui_px(22), ui_px(22))
+        fold_btn.setToolTip("Collapse / expand this spectral region card")
+        title_row.addWidget(fold_btn)
+
         title_lbl = QLabel(title_text)
-        title_lbl.setStyleSheet("font-size: 12pt; font-weight: bold;")
-        title_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        title_lbl.setStyleSheet(f"color: #f1f5f9; {ui_font_css('normal')} font-weight: bold;")
         title_row.addWidget(title_lbl)
+
+        summary_lbl = QLabel(self._region_summary_text(ID))
+        summary_lbl.setStyleSheet(f"color: #8b95a8; {ui_font_css('small')}")
+        frame._summary_lbl = summary_lbl
+        title_row.addWidget(summary_lbl)
+        title_row.addStretch()
+
+        add_line_btn = QPushButton("+ Line")
+        add_line_btn.setProperty("cellRole", "hud")
+        add_line_btn.setFixedHeight(ui_px(22))
+        if self._edit_mode():
+            add_line_btn.setEnabled(False)
+            add_line_btn.setToolTip("Disabled while editing a single spaxel (schema is locked)")
+        else:
+            add_line_btn.setToolTip("Add a new Gaussian emission line to this region (or press G on spectrum)")
+            add_line_btn.clicked.connect(partial(self.on_addline_widget, data_frame=df, frame_id=ID))
+        title_row.addWidget(add_line_btn)
+        self.buttons_dict[(ID, '__add_line__')] = add_line_btn
+
         del_btn = QPushButton("✕")
+        del_btn.setProperty("cellRole", "danger")
         del_btn.setFixedSize(ui_px(22), ui_px(22))
-        del_btn.setStyleSheet("background-color: lightcoral; color: black;")
         if self._edit_mode():
             del_btn.setEnabled(False)
             del_btn.setToolTip("Disabled while editing a single spaxel (schema is locked)")
@@ -14089,48 +15392,43 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         title_row.addWidget(del_btn)
         frame_layout.addLayout(title_row)
 
-        # ── Single grid: continuum header + continuum row + line header + line rows
-        grid_layout = QGridLayout()
-        grid_layout.setHorizontalSpacing(6)
+        # ── Collapsible Body Widget holding the Region Table Grid ───────────
+        body_widget = QWidget(frame)
+        grid_layout = QGridLayout(body_widget)
+        grid_layout.setHorizontalSpacing(5)
         grid_layout.setVerticalSpacing(3)
-        grid_layout.setContentsMargins(4, 4, 4, 4)
-        frame_layout.addLayout(grid_layout)
+        grid_layout.setContentsMargins(2, 2, 2, 2)
+        frame._grid_layout = grid_layout
+        frame._body_widget = body_widget
+        frame_layout.addWidget(body_widget)
 
-        n_cols = 17          # width of the line rows, and so of the whole grid
+        def _toggle_fold():
+            rid_int = int(ID)
+            now_collapsed = body_widget.isVisible()
+            body_widget.setVisible(not now_collapsed)
+            fold_btn.setText("▸" if now_collapsed else "▾")
+            if now_collapsed:
+                self._collapsed_regions.add(rid_int)
+            else:
+                self._collapsed_regions.discard(rid_int)
 
+        fold_btn.clicked.connect(_toggle_fold)
+        body_widget.setVisible(not is_collapsed)
+
+        _, _line_cols = self._visible_line_columns()
         self.add_continuum_buttons(ID, grid_layout)
-        # Continuum cells are far fewer than the line rows' 17 columns; spread
-        # them over the spare ones so the row fills the frame instead of
-        # bunching up on the left. The header row reuses the button row's
-        # spans so labels stay over their own cells.
-        _cont_spans = self._spread_grid_row(grid_layout, 1, n_cols)
+        n_cols = max(len(_line_cols) + 1, grid_layout.columnCount())
+
+        _cont_spans = self._spread_grid_row(grid_layout, 1, n_cols, last_narrow=False)
         if _cont_spans:
-            # Only follow the buttons. Left to compute its own spans the header
-            # would lay out independently — it has one cell fewer, having no
-            # label over the delete button — and the labels would drift off the
-            # cells they name.
-            self._spread_grid_row(grid_layout, 0, n_cols, spans=_cont_spans)
+            self._spread_grid_row(grid_layout, 0, n_cols, spans=_cont_spans, last_narrow=False)
 
         self.add_spectral_lines_button_header(grid_layout)
-        self.add_spectral_lines(ID, grid_layout)
+        self.add_spectral_lines(ID, grid_layout, del_col=n_cols - 1)
 
-        # Equal stretch on every column so content fills the frame width
         for col in range(n_cols):
-            grid_layout.setColumnStretch(col, 1)
+            grid_layout.setColumnStretch(col, 0 if col == n_cols - 1 else 1)
             grid_layout.setColumnMinimumWidth(col, 0)
-
-        # ── + Line button ───────────────────────────────────────────────────
-        add_line_btn = QPushButton('+ Line')
-        add_line_btn.setFixedHeight(ui_px(26))
-        if self._edit_mode():
-            add_line_btn.setEnabled(False)
-            add_line_btn.setToolTip('Disabled while editing a single spaxel (schema is locked)')
-        else:
-            add_line_btn.clicked.connect(partial(self.on_addline_widget, data_frame=df, frame_id=ID))
-        # Row = header(1) + continuum_header(1) + continuum_row(1) + line_header(1) + line_rows
-        n_lines = len(df.loc[df['region_ID'] == ID]) if 'region_ID' in df.columns else 0
-        grid_layout.addWidget(add_line_btn, 3 + n_lines * 2, 0)
-        self.buttons_dict[(ID, '__add_line__')] = add_line_btn
 
         # ── Append to vertical scroll layout ────────────────────────────────
         # Insert before the trailing stretch if one exists, otherwise just append
@@ -14157,6 +15455,14 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         
             if (frame_id, button_name) in self.buttons_dict:
                 button = self.buttons_dict[(frame_id, button_name)]
+                if button_name.endswith('~Line_Name'):
+                    lid = np.int64(button_name.split('~')[0])
+                    rmask = (np.int64(df['region_ID']) == np.int64(frame_id)) & (np.int64(df['Line_ID']) == lid)
+                    if rmask.any():
+                        face, tip = self._format_line_name_face(df.loc[rmask].iloc[0])
+                        button.setText(face)
+                        button.setToolTip(tip)
+                        return
                 button.setText(str(new_value))
     
     def on_deleteregion_button_click(self, frame_id):
@@ -14204,6 +15510,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         df_cont = df_cont.drop(df_cont.index[np.int64(df_cont["region_ID"]) == frame_id]).reset_index(drop=True)
 
         # Rebuild UI frames
+        self.buttons_dict.clear()
         for i in reversed(range(self.scroll_layout.count())):
             widget = self.scroll_layout.itemAt(i).widget()
             if isinstance(widget, QFrame):
@@ -14268,6 +15575,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         df = df.reset_index(drop=True)
 
         # Step 4: rebuild UI frames
+        self.buttons_dict.clear()
         for i in reversed(range(self.scroll_layout.count())):
             widget = self.scroll_layout.itemAt(i).widget()
             if isinstance(widget, QFrame):
@@ -14385,58 +15693,38 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             return
     
     
-        # Get the grid layout inside the frame (second item in the card VBoxLayout)
-        grid_layout = frame.layout().itemAt(1).layout()
+        grid_layout = getattr(frame, '_grid_layout', None) or frame.layout().itemAt(1).layout()
+        if getattr(frame, '_body_widget', None) is not None and not frame._body_widget.isVisible():
+            frame._body_widget.setVisible(True)
+            self._collapsed_regions.discard(int(frame_id))
 
-        # Retrieve the stored + Line button and remove it from its current position
-        add_line_button = self.buttons_dict.get((frame_id, '__add_line__'))
-        if add_line_button:
-            grid_layout.removeWidget(add_line_button)
-
-        # Only add the NEW (last) line row — re-drawing all rows creates duplicates
         df_region = df.loc[np.int64(df['region_ID']) == np.int64(frame_id)]
         n_lines = len(df_region)
-        last_row_idx = n_lines - 1  # 0-based index of the new line in df_region
+        last_row_idx = n_lines - 1
 
-        button_columns = ['Line_Name', 'Rest Wavelength',
-                          'Amp_0', 'Amp_0_lowlim', 'Amp_0_highlim',
-                          'Centroid_0', 'Centroid_0_lowlim', 'Centroid_0_highlim',
-                          'Sigma_0', 'Sigma_0_lowlim', 'Sigma_0_highlim',
-                          'Amp_fit', 'Centroid_fit', 'v_fit', 'Sigma_fit']
-
-        # grid row for the new line:
-        # row 0 = cont header, 1 = cont row, 2 = line header, 3..3+n-1 = line rows
+        _, button_columns = self._visible_line_columns()
+        del_col = max(len(button_columns), grid_layout.columnCount() - 1)
+        row_series = df_region.iloc[last_row_idx]
+        new_line_id = np.int64(row_series['Line_ID'])
         grid_row = 3 + last_row_idx * 2
 
         for col, col_name in enumerate(button_columns):
-            button_name = str(np.int64(df_region.iloc[last_row_idx]['Line_ID'])) + '~' + col_name
-            button_text = self._line_button_text(df_region.iloc[last_row_idx], col_name)
+            button_name = f"{new_line_id}~{col_name}"
+            button_text = self._line_button_text(row_series, col_name)
             btn = FrameButton(button_text, last_row_idx, col, frame_id, button_name)
             btn.setFixedHeight(ui_px(24))
-            if 'fit' in col_name:
-                btn.clicked.connect(partial(self.on_fit_button_click, frame_id=frame_id, button_name=button_name))
-            else:
-                btn.clicked.connect(partial(self.on_button_click, data_frame=df, frame_id=frame_id, button_name=button_name))
-            # Colored border matching this line's component overlay color
-            if col_name == 'Line_Name':
-                _clr = self._line_overlay_color(df_region.iloc[last_row_idx]['Line_ID'])
-                if _clr:
-                    btn.setStyleSheet(f"border: 2px solid {_clr}; border-radius: 4px;")
+            self._configure_line_cell_button(btn, row_series, frame_id, col_name)
             grid_layout.addWidget(btn, grid_row, col)
             self.buttons_dict[(frame_id, button_name)] = btn
 
-        # Delete button at rightmost position of the new line row
-        new_line_id = np.int64(df_region.iloc[last_row_idx]['Line_ID'])
-        del_btn = FrameButton('x', last_row_idx, len(button_columns), frame_id, f'del_line_{new_line_id}')
-        del_btn.setFixedHeight(ui_px(24))
-        del_btn.setStyleSheet("background-color: lightcoral; color: black;")
+        del_btn = FrameButton('✕', last_row_idx, del_col, frame_id, f'del_line_{new_line_id}', cell_role='danger')
+        del_btn.setFixedSize(ui_px(22), ui_px(22))
+        del_btn.setToolTip('Delete this emission line')
         del_btn.clicked.connect(partial(self.on_deleteline_button_click, frame_id=frame_id, line_id=new_line_id))
-        grid_layout.addWidget(del_btn, grid_row, len(button_columns))
+        grid_layout.addWidget(del_btn, grid_row, del_col)
         self.buttons_dict[(frame_id, f'del_line_{new_line_id}')] = del_btn
 
-        # Re-place the + Line button immediately below the new last row
-        if add_line_button:
-            grid_layout.addWidget(add_line_button, grid_row + 1, 0)
+        self._refresh_region_summaries()
 
         # """
     
@@ -14449,29 +15737,39 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
 
     def _show_source_dialog(self):
-        """Source name dialog with NED name-resolve and coordinate-resolve options."""
-        global df_obs, FITS_HEADER
+        """Target metadata dialog (Source, z, R) with NED name & coordinate resolution."""
+        global df_obs, FITS_HEADER, R_PROVENANCE
 
-        current_name = str(df_obs.loc[0, 'sourcename']) if len(df_obs) > 0 else ''
-        current_z    = str(df_obs.loc[0, 'redshift'])   if len(df_obs) > 0 else ''
+        current_name = str(df_obs.loc[0, 'sourcename'])     if len(df_obs) > 0 else ''
+        current_z    = str(df_obs.loc[0, 'redshift'])       if len(df_obs) > 0 else ''
+        current_rp   = str(df_obs.loc[0, 'resolvingpower']) if len(df_obs) > 0 else ''
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle('Source Information')
-        dialog.setMinimumWidth(ui_px(420))
+        dialog = QDialog(self.viewer_window)
+        dialog.setWindowTitle('Target Metadata (Source, z, R)')
+        dialog.setMinimumWidth(ui_px(430))
         layout = QVBoxLayout(dialog)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
-        # ── Name row ─────────────────────────────────────────────────────────
-        layout.addWidget(QLabel('Source name:'))
+        # ── Name + z + R form ─────────────────────────────────────────────────
+        form = QFormLayout()
         name_edit = QLineEdit(current_name)
         name_edit.setPlaceholderText('e.g. NGC 1068')
-        layout.addWidget(name_edit)
+        z_edit = QLineEdit('' if current_z == 'nan' else current_z)
+        z_edit.setPlaceholderText('e.g. 0.0394')
+        rp_edit = QLineEdit('' if current_rp == 'nan' else current_rp)
+        rp_edit.setPlaceholderText('e.g. 3000')
+        form.addRow('Source name:', name_edit)
+        form.addRow('Redshift (z):', z_edit)
+        form.addRow('Resolving power (R):', rp_edit)
+        layout.addLayout(form)
 
         # ── Resolve buttons ───────────────────────────────────────────────────
-        resolve_name_btn  = QPushButton('Resolve name  (NED)')
-        resolve_coord_btn = QPushButton('Resolve coordinates  (NED)')
-        layout.addWidget(resolve_name_btn)
-        layout.addWidget(resolve_coord_btn)
+        ned_row = QHBoxLayout()
+        resolve_name_btn  = QPushButton('Resolve name (NED)')
+        resolve_coord_btn = QPushButton('Resolve coordinates (NED)')
+        ned_row.addWidget(resolve_name_btn)
+        ned_row.addWidget(resolve_coord_btn)
+        layout.addLayout(ned_row)
 
         # ── Status label ──────────────────────────────────────────────────────
         status = QLabel('')
@@ -14491,18 +15789,17 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             """Write the NED redshift into HyperCube state, keeping the user's name.
 
             NED is consulted for the MEASUREMENT, never to relabel the target.
-            The canonical identifier NED returns for "F01364-1042" may be
-            "2MASX J01385289-1027113"; substituting it silently breaks every
-            join the user has against their own catalogues, file names and
-            manifests. NED's name is adopted only when the user gave none.
             """
             user_name = name_edit.text().strip()
             label = user_name or ned_name
             name_edit.setText(label)
+            z_edit.setText(f'{ned_z:.6f}')
             df_obs.loc[0, 'sourcename'] = label
             df_obs.loc[0, 'redshift']   = ned_z
             self.source_name_button.setText(f'Source: {label}')
             self.source_redshift_button.setText(f'z: {ned_z}')
+            if hasattr(self.viewer_window, 'bkg_image_btn'):
+                self.viewer_window.bkg_image_btn.setEnabled(True)
 
         def _query_ned_by_name():
             name = name_edit.text().strip()
@@ -14603,15 +15900,34 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 status.setText(f'NED query failed: {e}')
 
         def _commit():
-            # Save whatever name is in the box (user may have typed without resolving)
+            global R_PROVENANCE
             df_obs.loc[0, 'sourcename'] = name_edit.text().strip()
-            self.source_name_button.setText(f'Source: {name_edit.text().strip()}')
+            z_txt = z_edit.text().strip()
+            if z_txt:
+                try:
+                    df_obs.loc[0, 'redshift'] = float(z_txt)
+                except ValueError:
+                    pass
+            rp_txt = rp_edit.text().strip()
+            if rp_txt:
+                try:
+                    new_rp = float(rp_txt)
+                    if str(df_obs.loc[0, 'resolvingpower']) != rp_txt:
+                        R_PROVENANCE = ''
+                    df_obs.loc[0, 'resolvingpower'] = int(new_rp) if new_rp.is_integer() else new_rp
+                except ValueError:
+                    pass
+            self.sync_obs_buttons()
+            if name_edit.text().strip() and hasattr(self.viewer_window, 'bkg_image_btn'):
+                self.viewer_window.bkg_image_btn.setEnabled(True)
             dialog.accept()
 
         resolve_name_btn.clicked.connect(_query_ned_by_name)
         resolve_coord_btn.clicked.connect(_query_ned_by_coords)
         ok_btn.clicked.connect(_commit)
         name_edit.returnPressed.connect(_commit)
+        z_edit.returnPressed.connect(_commit)
+        rp_edit.returnPressed.connect(_commit)
         cancel_btn.clicked.connect(dialog.reject)
 
         dialog.exec_()
@@ -14683,86 +15999,43 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             
         if ('_highlim' in button_name) or ('_lowlim' in button_name):
             _param = button_name.split('~')[1]
-            _rowmask = ((df['region_ID'].astype(int)==frame_id) &
-                        (df['Line_ID'].astype(float)==float(button_name.split('~')[0])))
+            _rowmask = ((df['region_ID'].astype(int) == frame_id) &
+                        (df['Line_ID'].astype(float) == float(button_name.split('~')[0])))
             _raw = df.loc[_rowmask, _param].item()
             if _param.startswith('Sigma_0'):
-                # σ bounds are stored in Å but edited in km/s
                 _cen0 = df.loc[_rowmask, 'Centroid_0'].item()
-                string = _fmt(sigma_wl_to_kms(_raw, _cen0))
+                string = self._format_sigma_bound_kms(_raw, _cen0)
             else:
-                string = str(_raw)
-            text_box = self._popup_editor(frame_id, button_name, string)
-            # # # # Connect the returnPressed signal to handle text submission
-            text_box.returnPressed.connect(lambda: self.on_submit(text_box, data_frame, frame_id, button_name, button_type='param_limit'))
-        
+                string = _fmt_param(_raw, _param)
+            self._start_inline_cell_edit(frame_id, button_name, string, df, 'param_limit')
+
         else:
-        
-            if any(x in button_name for x in ['sourcename','redshift','resolvingpower']):
+            if any(x in button_name for x in ['sourcename', 'redshift', 'resolvingpower']):
                 if 'sourcename' in button_name:
                     self._show_source_dialog()
                 else:
                     string = df_obs[button_name].item()
                     text_box = self._popup_editor(frame_id, button_name, string)
-                    text_box.returnPressed.connect(lambda: self.on_submit(text_box, data_frame, frame_id, button_name, button_type='obs_button'))
-            else:
-            
-            
-                if button_name.split('~')[0] == 'continuum':
-                    string = str(data_frame.loc[np.int64(data_frame['region_ID']) == frame_id][button_name.split('~')[1]].item())
-                    button_type = 'continuum'
-                elif button_name.split('~')[0] == 'stellar':
-                    # Stellar continuum cells are handled by the dedicated block
-                    # below; skip the per-line lookup (would fail on df_cont).
-                    button_type = 'stellar'
-                # elif button_name.split('~')[1] == 'Line_Name':
-                #     string = str(data_frame.loc[(data_frame['region_ID'] == np.float64(frame_id)) & (np.float64(data_frame['Line_ID'])==np.float64(button_name.split(',')[0]))][button_name.split('~')[1]].item())
-                else:
-                    string = str(data_frame.loc[(data_frame['region_ID'].astype(float) == float(frame_id)) & (data_frame['Line_ID'].astype(float)==float(button_name.split('~')[0]))][button_name.split('~')[1]].item())
-                    button_type = 'line'
-                
-            if button_name.split('~')[0] == 'continuum':
+                    text_box.returnPressed.connect(
+                        lambda: self.on_submit(text_box, data_frame, frame_id, button_name, button_type='obs_button'))
+                return
+
+            prefix = button_name.split('~')[0]
+            if prefix == 'continuum':
                 cparam = button_name.split('~')[1]
-                # x-ranges are locked to the base template while editing one spaxel
                 if self._edit_mode() and cparam in ('x1', 'x2'):
                     return
-                cur = data_frame.loc[np.int64(data_frame['region_ID']) == frame_id, cparam]
-                current_val = str(cur.item()) if len(cur) else ''
-                dialog = QDialog(self)
-                dialog.setWindowTitle(f'Edit {cparam}')
-                layout = QVBoxLayout(dialog)
-                layout.addWidget(QLabel(f'{cparam}  (current: {current_val})'))
-                tb = QLineEdit(); tb.setText(current_val); tb.selectAll()
-                layout.addWidget(tb)
-                btn_row = QHBoxLayout()
-                ok_btn = QPushButton('OK'); ok_btn.setDefault(True)
-                ok_btn.clicked.connect(lambda: [self.on_submit(tb, data_frame, frame_id, button_name, button_type='continuum_param'), dialog.accept()])
-                tb.returnPressed.connect(lambda: [self.on_submit(tb, data_frame, frame_id, button_name, button_type='continuum_param'), dialog.accept()])
-                cancel_btn = QPushButton('Cancel'); cancel_btn.clicked.connect(dialog.reject)
-                btn_row.addWidget(ok_btn); btn_row.addWidget(cancel_btn)
-                layout.addLayout(btn_row)
-                self._place_at_button(dialog, frame_id, button_name)
-                dialog.exec_()
+                cur = df_cont.loc[np.int64(df_cont['region_ID']) == frame_id, cparam]
+                current_val = (str(cur.item()) if cparam == 'Continuum Name' else _fmt(cur.item())) if len(cur) else ''
+                self._start_inline_cell_edit(frame_id, button_name, current_val, df_cont, 'continuum_param')
+                return
 
-            if button_name.split('~')[0] == 'stellar':
-                sparam = button_name.split('~')[1]   # e.g. stellar_V_0
+            if prefix == 'stellar':
+                sparam = button_name.split('~')[1]
                 cur = df_cont.loc[np.int64(df_cont['region_ID']) == frame_id, sparam]
                 current_val = _fmt(cur.item()) if len(cur) else ''
-                dialog = QDialog(self)
-                dialog.setWindowTitle(f'Edit {sparam}')
-                layout = QVBoxLayout(dialog)
-                layout.addWidget(QLabel(f'{sparam}  (current: {current_val})'))
-                tb = QLineEdit(); tb.setText(current_val); tb.selectAll()
-                layout.addWidget(tb)
-                btn_row = QHBoxLayout()
-                ok_btn = QPushButton('OK'); ok_btn.setDefault(True)
-                ok_btn.clicked.connect(lambda: [self.on_submit(tb, df_cont, frame_id, button_name, button_type='stellar_param'), dialog.accept()])
-                tb.returnPressed.connect(lambda: [self.on_submit(tb, df_cont, frame_id, button_name, button_type='stellar_param'), dialog.accept()])
-                cancel_btn = QPushButton('Cancel'); cancel_btn.clicked.connect(dialog.reject)
-                btn_row.addWidget(ok_btn); btn_row.addWidget(cancel_btn)
-                layout.addLayout(btn_row)
-                self._place_at_button(dialog, frame_id, button_name)
-                dialog.exec_()
+                self._start_inline_cell_edit(frame_id, button_name, current_val, df_cont, 'stellar_param')
+                return
 
             if any(p in button_name for p in ['Centroid_0', 'Amp_0', 'Sigma_0']):
                 param = button_name.split('~')[1]
@@ -14771,36 +16044,22 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                             (np.int64(df['Line_ID']) == line_id))
                 current = df.loc[_rowmask, param]
                 _is_sigma = param.startswith('Sigma_0')
+                _cen0 = df.loc[_rowmask, 'Centroid_0'].item() if len(current) else np.nan
                 if _is_sigma and len(current):
-                    _cen0 = df.loc[_rowmask, 'Centroid_0'].item()
                     current_val = _fmt(sigma_wl_to_kms(current.item(), _cen0))
                 else:
                     current_val = _fmt(current.item()) if len(current) else ''
-                dialog = QDialog(self)
-                dialog.setWindowTitle(f'Edit {param}')
-                layout = QVBoxLayout(dialog)
-                _unit = ' [km/s]' if _is_sigma else ''
-                layout.addWidget(QLabel(f'{param}{_unit}  (current: {current_val})'))
-                text_box_p = QLineEdit()
-                text_box_p.setText(current_val)
-                text_box_p.selectAll()
-                layout.addWidget(text_box_p)
-                btn_row = QHBoxLayout()
-                ok_btn = QPushButton('OK')
-                ok_btn.setDefault(True)
-                ok_btn.clicked.connect(lambda: [self.on_submit(text_box_p, data_frame, frame_id, button_name, button_type='line_param'), dialog.accept()])
-                text_box_p.returnPressed.connect(lambda: [self.on_submit(text_box_p, data_frame, frame_id, button_name, button_type='line_param'), dialog.accept()])
-                cancel_btn = QPushButton('Cancel')
-                cancel_btn.clicked.connect(dialog.reject)
-                btn_row.addWidget(ok_btn)
-                btn_row.addWidget(cancel_btn)
-                layout.addLayout(btn_row)
-                self._place_at_button(dialog, frame_id, button_name)
-                dialog.exec_()
+                self._start_inline_cell_edit(frame_id, button_name, current_val, df, 'line_param')
+                return
 
             if 'Rest Wavelength' in button_name:
-                text_box = self._popup_editor(frame_id, button_name)
-                text_box.returnPressed.connect(lambda: self.on_submit(text_box, data_frame, frame_id, button_name, button_type='RestWavelength'))
+                line_id = np.int64(button_name.split('~')[0])
+                _rowmask = ((np.int64(df['region_ID']) == frame_id) &
+                            (np.int64(df['Line_ID']) == line_id))
+                cur = df.loc[_rowmask, 'Rest Wavelength']
+                cur_txt = _fmt_param(cur.item(), 'Rest Wavelength') if len(cur) else ''
+                self._start_inline_cell_edit(frame_id, button_name, cur_txt, df, 'RestWavelength')
+                return
     
             if 'Line_Name' in button_name:
                 
@@ -15067,6 +16326,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                     selected_group = next(
                         (lbl for lbl, box in kgroup_checkboxes.items() if box.isChecked()), '')
                     self._save_line_kgroup(linename, selected_group)
+                    self._refresh_line_name_badges()
                     submit_confirm.show()
                     QTimer.singleShot(2500, submit_confirm.hide)
 
@@ -15535,12 +16795,216 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             return None
         return svg_colors[idx % len(svg_colors)]
 
+    def _editable_row_sequence(self, frame_id, button_name):
+        """Ordered list of inline-editable button_names in the same row for Tab / Shift+Tab navigation."""
+        prefix = button_name.split('~')[0]
+        if prefix in ('continuum', 'stellar'):
+            candidates = [
+                'continuum~Continuum Name', 'continuum~x1', 'continuum~x2',
+                'continuum~Slope_0', 'continuum~Intercept_0',
+                'stellar~stellar_V_0', 'stellar~stellar_sigma_0',
+                'stellar~stellar_scale_0', 'stellar~stellar_h3_0', 'stellar~stellar_h4_0',
+            ]
+            if self._edit_mode():
+                candidates = [c for c in candidates if c not in ('continuum~x1', 'continuum~x2')]
+            return [c for c in candidates if (frame_id, c) in self.buttons_dict and self.buttons_dict[(frame_id, c)].isEnabled()]
+        lid = prefix
+        _, vis_cols = self._visible_line_columns()
+        edit_cols = [c for c in vis_cols if c != 'Line_Name' and 'fit' not in c]
+        return [f"{lid}~{c}" for c in edit_cols if (frame_id, f"{lid}~{c}") in self.buttons_dict]
+
+    def _start_inline_cell_edit(self, frame_id, button_name, initial_text, data_frame, button_type):
+        """Open a zero-popup inline spreadsheet QLineEdit directly inside the clicked cell.
+
+        Enter / click-away commits; Tab / Shift+Tab commits and advances to the
+        adjacent editable cell; Escape cancels cleanly.
+        """
+        btn = self._resolve_target_button(frame_id, button_name)
+        if btn is None or not btn.isVisible():
+            tb = self._popup_editor(frame_id, button_name, initial_text)
+            tb.returnPressed.connect(
+                lambda: self.on_submit(tb, data_frame, frame_id, button_name, button_type=button_type))
+            return
+
+        if getattr(self, '_active_inline_editor', None) is not None:
+            try:
+                self._active_inline_editor.close()
+            except Exception:
+                pass
+            self._active_inline_editor = None
+
+        parent = btn.parentWidget() or self.main_widget
+        editor = QLineEdit(parent)
+        editor.setGeometry(btn.geometry())
+        editor.setStyleSheet(
+            'QLineEdit { background-color: #0d1017; color: #ffffff; border: 1.5px solid #f59e0b;'
+            ' border-radius: 4px; padding: 1px 5px;'
+            ' font-family: "Menlo", "Monaco"; }')
+        editor.setText('' if initial_text is None else str(initial_text))
+        editor.selectAll()
+
+        state = {'done': False}
+
+        def _commit(step=0):
+            if state['done']:
+                return
+            state['done'] = True
+            txt = editor.text().strip()
+            editor.hide()
+            editor.deleteLater()
+            self._active_inline_editor = None
+            if txt != ('' if initial_text is None else str(initial_text)):
+                try:
+                    self.on_submit(editor, data_frame, frame_id, button_name, button_type=button_type)
+                    if self._edit_mode():
+                        self.viewer_window._persist_edit_override()
+                    self._refresh_region_summaries()
+                    if button_type in ('line_param', 'param_limit'):
+                        lid_i = np.int64(button_name.split('~')[0])
+                        base_p = button_name.split('~')[1].replace('_lowlim', '').replace('_highlim', '')
+                        rmask = (np.int64(df['region_ID']) == frame_id) & (np.int64(df['Line_ID']) == lid_i)
+                        mbtn = self.buttons_dict.get((frame_id, f'{lid_i}~{base_p}'))
+                        if mbtn is not None and rmask.any():
+                            self._style_line_param_button(mbtn, df.loc[rmask].iloc[0], base_p)
+                except Exception as exc:
+                    print(f'Inline edit ignored ({exc})')
+            if step != 0:
+                seq = self._editable_row_sequence(frame_id, button_name)
+                if button_name in seq:
+                    nxt = seq[(seq.index(button_name) + step) % len(seq)]
+                    QTimer.singleShot(0, lambda: self.on_button_click(data_frame, frame_id, nxt))
+
+        def _cancel():
+            if state['done']:
+                return
+            state['done'] = True
+            editor.hide()
+            editor.deleteLater()
+            self._active_inline_editor = None
+
+        class _CellFilter(QObject):
+            def eventFilter(self_f, obj, ev):
+                if ev.type() == QEvent.KeyPress:
+                    if ev.key() == Qt.Key_Escape:
+                        _cancel()
+                        return True
+                    if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
+                        _commit(0)
+                        return True
+                    if ev.key() == Qt.Key_Tab:
+                        _commit(+1)
+                        return True
+                    if ev.key() == Qt.Key_Backtab:
+                        _commit(-1)
+                        return True
+                elif ev.type() == QEvent.FocusOut:
+                    _commit(0)
+                return False
+
+        flt = _CellFilter(editor)
+        editor._flt = flt
+        editor.installEventFilter(flt)
+        self._active_inline_editor = editor
+        editor.show()
+        editor.raise_()
+        editor.setFocus()
+
+    def _show_param_bounds_dialog(self, frame_id, button_name):
+        """Compact right-click popover on Amp_0 / Centroid_0 / Sigma_0 to edit Min & Max bounds."""
+        global df
+        param = button_name.split('~')[1]
+        line_id = np.int64(button_name.split('~')[0])
+        _rowmask = ((np.int64(df['region_ID']) == frame_id) &
+                    (np.int64(df['Line_ID']) == line_id))
+        if not _rowmask.any():
+            return
+        _is_sigma = param.startswith('Sigma_0')
+        _cen0 = df.loc[_rowmask, 'Centroid_0'].item()
+        if _is_sigma:
+            current_val = _fmt(sigma_wl_to_kms(df.loc[_rowmask, param].item(), _cen0))
+        else:
+            current_val = _fmt(df.loc[_rowmask, param].item())
+
+        lo_col, hi_col = f'{param}_lowlim', f'{param}_highlim'
+        lo_raw = df.loc[_rowmask, lo_col].item() if lo_col in df.columns else (0.0 if param != 'Centroid_0' else -np.inf)
+        hi_raw = df.loc[_rowmask, hi_col].item() if hi_col in df.columns else np.inf
+        if _is_sigma:
+            lo_init = self._format_sigma_bound_kms(lo_raw, _cen0) or '0'
+            hi_init = self._format_sigma_bound_kms(hi_raw, _cen0) or 'inf'
+        else:
+            lo_init = _fmt_param(lo_raw, lo_col) or ('-inf' if param == 'Centroid_0' else '0')
+            hi_init = _fmt_param(hi_raw, hi_col) or 'inf'
+
+        dialog = QDialog(self.viewer_window)
+        dialog.setWindowTitle(f'{param} — Value & Bounds')
+        form = QFormLayout(dialog)
+        _unit = ' [km/s]' if _is_sigma else (' [Å]' if param == 'Centroid_0' else '')
+        text_box_p = QLineEdit(current_val)
+        min_box = QLineEdit(lo_init)
+        max_box = QLineEdit(hi_init)
+        form.addRow(f'Initial guess{_unit}:', text_box_p)
+        form.addRow(f'Min bound{_unit}:', min_box)
+        form.addRow(f'Max bound{_unit}:', max_box)
+        hint = QLabel('Use -inf / inf for unbounded.')
+        hint.setStyleSheet(f"color: #8b95a8; {ui_font_css('small')}")
+        form.addRow(hint)
+
+        def _save_all():
+            self.on_submit(text_box_p, df, frame_id, button_name, button_type='line_param')
+            cen_now = df.loc[_rowmask, 'Centroid_0'].item() if _rowmask.any() else _cen0
+            for b_box, b_col in ((min_box, lo_col), (max_box, hi_col)):
+                txt = b_box.text().strip()
+                if not txt:
+                    continue
+                try:
+                    entered_b = float(txt)
+                except ValueError:
+                    continue
+                if _is_sigma and np.isfinite(entered_b):
+                    store_b = sigma_kms_to_wl(entered_b, cen_now)
+                    disp_b = _fmt_param(entered_b, b_col)
+                else:
+                    store_b = entered_b
+                    disp_b = _fmt_param(entered_b, b_col)
+                df.loc[_rowmask, b_col] = store_b
+                self.update_button_value(frame_id, f'{line_id}~{b_col}', disp_b)
+            main_btn = self.buttons_dict.get((frame_id, button_name))
+            if main_btn is not None and _rowmask.any():
+                self._style_line_param_button(main_btn, df.loc[_rowmask].iloc[0], param)
+            if self._edit_mode():
+                self.viewer_window._persist_edit_override()
+            dialog.accept()
+
+        btn_row = QHBoxLayout()
+        ok_btn = QPushButton('Apply'); ok_btn.setDefault(True)
+        ok_btn.clicked.connect(_save_all)
+        text_box_p.returnPressed.connect(_save_all)
+        min_box.returnPressed.connect(_save_all)
+        max_box.returnPressed.connect(_save_all)
+        cancel_btn = QPushButton('Cancel')
+        cancel_btn.clicked.connect(dialog.reject)
+        btn_row.addWidget(ok_btn); btn_row.addWidget(cancel_btn)
+        form.addRow(btn_row)
+        self._place_at_button(dialog, frame_id, button_name)
+        min_box.setFocus()
+        min_box.selectAll()
+        dialog.exec_()
+
+    def _resolve_target_button(self, frame_id, button_name):
+        if button_name == 'sourcename':
+            return getattr(self, 'source_name_button', None)
+        if button_name == 'redshift':
+            return getattr(self, 'source_redshift_button', None)
+        if button_name == 'resolvingpower':
+            return getattr(self, 'resolving_power_button', None)
+        return self.buttons_dict.get((frame_id, button_name))
+
     def _place_at_button(self, widget, frame_id, button_name, dy=0):
         """Move a popup/dialog so it opens at the button that was clicked
         rather than centred on the panel (or at the top-left of the screen),
         clamped to stay fully on the screen it lands on."""
         widget.adjustSize()
-        btn = self.buttons_dict.get((frame_id, button_name))
+        btn = self._resolve_target_button(frame_id, button_name)
         pos = (btn.mapToGlobal(btn.rect().topLeft())
                if (btn is not None and btn.isVisible()) else QCursor.pos())
         pos.setY(pos.y() + dy)
@@ -15565,11 +17029,11 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         Falls back to the cursor position if the button cannot be located (a
         panel rebuild between click and popup, say).
         """
-        box = QLineEdit(self)
+        box = QLineEdit(self.viewer_window)
         box.setWindowFlags(Qt.Popup)
         box.setText('' if text is None else str(text))
         box.selectAll()
-        btn = self.buttons_dict.get((frame_id, button_name))
+        btn = self._resolve_target_button(frame_id, button_name)
         box.resize(max(ui_px(120), btn.width() if btn is not None else 0), ui_px(26))
         if btn is not None and btn.isVisible():
             pos = btn.mapToGlobal(btn.rect().topLeft())

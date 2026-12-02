@@ -325,6 +325,27 @@ def run_target(template, row, args, out_dir):
         summary['seed_velocity'] = seeds.describe()
         print(f'  [{tid}] {seeds.describe()} ({seeds.seconds:.1f}s)', flush=True)
 
+    # CiK learned prior (experimental): encode once, then the kernel's single seam.
+    prior_spec = None
+    if args.cik_prior:
+        import HyperCube_prior
+        R_cube = float(lsf.R(np.median(wl)))
+        bundle = HyperCube_prior.load_bundle(args.cik_prior)
+        first = None
+        if bundle.needs_first_pass:  # ordinary fits of the gated spaxels = the neighbours' context
+            first, _ = HF.run_pool(
+                cube=data, wavelengths=wl, params=params, df=df_run, df_cont=df_cont_run,
+                z=z, R=R_cube, gated=gated, radec=(ras, decs), n_workers=args.cores,
+                err_cube=err, sigma_label=sigma_label, sequential=args.sequential,
+                max_nfev=args.max_nfev, stellar_specs=stellar_specs, stellar_mask=stellar_mask)
+        cmap = bundle.encode_cube(data, wl, z, R_cube, first_pass=first)
+        prior_spec = bundle.prior_spec(
+            cmap, wl, z, R_cube, lam=args.cik_lambda,
+            windows=[(float(r['x1']), float(r['x2'])) for _, r in df_cont_run.iterrows()])
+        fit_stem = f'{fit_stem}_cik'
+        summary['cik_prior'] = f'{bundle.version} λ={args.cik_lambda:g}, {int(cmap.ood.sum())} OOD spaxels'
+        print(f'  [{tid}] CiK prior {summary["cik_prior"]}', flush=True)
+
     last = [0]
 
     def progress(done, total):
@@ -339,7 +360,7 @@ def run_target(template, row, args, out_dir):
         n_workers=args.cores, err_cube=err, sigma_label=sigma_label,
         sequential=args.sequential, max_nfev=args.max_nfev,
         stellar_specs=stellar_specs, stellar_mask=stellar_mask,
-        progress_cb=progress, seed_vel=seed_vel)
+        progress_cb=progress, seed_vel=seed_vel, prior_spec=prior_spec)
 
     df_fit = pd.DataFrame(line_rows)
     df_stellar = pd.DataFrame(stellar_rows)
@@ -373,7 +394,8 @@ def main(argv=None):
     ap.add_argument('--out', required=True)
     ap.add_argument('--targets', default='',
                     help='comma-separated target_ids; default is every enabled row')
-    ap.add_argument('--cores', type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    ap.add_argument('--cores', type=int, default=HF.default_workers(),
+                    help='worker processes (default: all logical CPUs but one)')
     ap.add_argument('--dry-run', action='store_true',
                     help='expand and report coverage only; do not fit')
     ap.add_argument('--snr', type=float, default=None,
@@ -404,6 +426,10 @@ def main(argv=None):
     ap.add_argument('--seed-fmin', type=float, default=0.25,
                     help='share of line signal the template must explain to be '
                          'trusted (rejects aliases)')
+    ap.add_argument('--cik-prior', nargs='?', const='cik/models/cik_v0', default=None, metavar='BUNDLE',
+                    help='EXPERIMENTAL: add the CiK learned context prior (default bundle cik/models/cik_v0); '
+                         'outputs get a _cik stem')
+    ap.add_argument('--cik-lambda', type=float, default=1.0, help='CiK prior weight λ')
     ap.add_argument('--muse-lsf', default=hlsf.MUSE_LSF_DEFAULT,
                     choices=sorted(hlsf.MUSE_LSF_MODELS))
     args = ap.parse_args(argv)
