@@ -9201,6 +9201,16 @@ class ViewerWindow(QMainWindow):
         else:
             image = np.array(data, dtype=np.float64)
 
+        # Every field shown here — white light, channel map, fit or quality map —
+        # arrives in the cube's original orientation. Keep the user's rotate /
+        # flip: draw the transformed version (_last_data above stays original,
+        # which is what the spaxel lookup and the next transform expect).
+        if (not getattr(self, '_applying_transform', False)
+                and (getattr(self, '_cube_rotation', 0) % 4 or getattr(self, '_cube_flip_h', False)
+                     or getattr(self, '_cube_flip_v', False))):
+            self._cube_redraw_transformed()
+            return
+
         # ── Apply spatial mask, if one is active ──────────────────────
         # _spaxel_mask is a boolean (ny, nx) array: True = hidden. It is
         # applied to every displayed field (white-light or any parameter /
