@@ -94,9 +94,11 @@ Qt-free), the Sky Layers window (*Cube → Background Image & WCS Alignment…*)
 
 ### Experimental (needs a component not in this repository)
 
-- **CiK prior** (`HyperCube_prior.py`, *Fit* menu and `--cik-prior` / `--cik-lambda` in
-  the batch): a learned context prior. Needs torch, zuko and a model bundle; without
-  them the control is greyed out. Outputs made with it carry a `_cik` stem and `cik_*`
+- **CiK prior** (`HyperCube_prior.py`; *Fit → CiK Context Prior* and *CiK Prior Weight
+  (λ)…*, a checkbox in the Fit Parameters panel, and `--cik-prior` / `--cik-lambda` in
+  the batch): a learned context prior. Needs torch, zuko and a model bundle under
+  `cik/models/`; bundles are not released yet, so on a standard install the controls
+  are greyed out. Outputs made with it carry a `_cik` stem and `cik_*`
   columns.
 
 ### Added — local extensions
