@@ -8,7 +8,7 @@ Created on Fri Mar 28 15:01:22 2025
 
 # Real module attribute (it used to sit inside the docstring, where nothing could
 # read it and it went stale). Keep in step with CHANGELOG.md and the git tag.
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 
 
@@ -9733,6 +9733,7 @@ class ViewerWindow(QMainWindow):
 
         # ── 1. File ──────────────────────────────────────────────────────────
         file_menu = menu_bar.addMenu("File")
+        self._menus = {'File': file_menu}
         _act(file_menu, "Open FITS Cube…", self.open_fits_file, "Ctrl+O")
         _act(file_menu, "Load Session…", self.load_session, "Ctrl+Shift+O")
         _act(file_menu, "Save Session…", self.save_session, "Ctrl+S")
@@ -9756,22 +9757,22 @@ class ViewerWindow(QMainWindow):
         _act(file_menu, "Load Rest-Frame Template…", _load_tpl_and_show)
         self._act_save_template = _act(file_menu, "Save Rest-Frame Template…", fp.save_template)
         file_menu.addSeparator()
-        self._act_open_agnpipe = _act(file_menu, "Open in AGNPipe…", fp.open_in_agnpipe)
-        file_menu.addSeparator()
-        _act(file_menu, "Quit HyperCube", self.close, "Ctrl+Q", role=QAction.QuitRole)
+        self._act_quit = _act(file_menu, "Quit HyperCube", self.close, "Ctrl+Q", role=QAction.QuitRole)
+        # Actions that need a cube fit (local extensions may add to it).
+        self._fit_actions = [self._act_save_fit_csv, self._act_save_fit_fits]
 
         def _sync_file_menu():
             has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
             has_model = isinstance(globals().get('df_cont'), pd.DataFrame) and len(df_cont) > 0
-            self._act_save_fit_csv.setEnabled(has_fit)
-            self._act_save_fit_fits.setEnabled(has_fit)
-            self._act_open_agnpipe.setEnabled(has_fit)
+            for act in self._fit_actions:
+                act.setEnabled(has_fit)
             self._act_save_template.setEnabled(has_model)
         file_menu.aboutToShow.connect(_sync_file_menu)
         _sync_file_menu()
 
         # ── 2. Cube ──────────────────────────────────────────────────────────
         cube_menu = menu_bar.addMenu("Cube")
+        self._menus['Cube'] = cube_menu
         _act(cube_menu, "Target Metadata (Source, z, R)…", fp._show_source_dialog)
         self._act_meas_errors = _act(cube_menu, "Measurement Errors (1σ)…", fp.open_measurement_errors_dialog)
         self._act_selfsky     = _act(cube_menu, "Self-Sky Subtraction…", fp.open_selfsky_dialog)
@@ -9795,6 +9796,7 @@ class ViewerWindow(QMainWindow):
 
         # ── 3. Model ─────────────────────────────────────────────────────────
         model_menu = menu_bar.addMenu("Model")
+        self._menus['Model'] = model_menu
 
         def _add_blank_region():
             self._show_fit_dock()
@@ -9824,6 +9826,7 @@ class ViewerWindow(QMainWindow):
 
         # ── 4. Fit ───────────────────────────────────────────────────────────
         fit_menu = menu_bar.addMenu("Fit")
+        self._menus['Fit'] = fit_menu
         _act(fit_menu, "Fit Current Spaxel", fp.fit_single_spaxel, "Ctrl+Return")
         self._act_edit_spaxel   = _act(fit_menu, "Edit / Clear Current Spaxel Fit…", fp.clear_spaxel_fit)
         self._act_cancel_edit   = _act(fit_menu, "Cancel Spaxel Edit", fp.cancel_spaxel_edit)
@@ -9897,6 +9900,7 @@ class ViewerWindow(QMainWindow):
 
         # ── 5. Maps ──────────────────────────────────────────────────────────
         maps_menu = menu_bar.addMenu("Maps")
+        self._menus['Maps'] = maps_menu
         self._act_white_light = _act(maps_menu, "Show White-Light Cube Image", self._show_white_light_image)
         _act(maps_menu, "Mask Spaxels (Map / S/N Gate)…", fp.mask_spaxels, "Ctrl+M")
         maps_menu.addSeparator()
@@ -9983,6 +9987,7 @@ class ViewerWindow(QMainWindow):
 
         # ── 6. View ──────────────────────────────────────────────────────────
         view_menu = menu_bar.addMenu("View")
+        self._menus['View'] = view_menu
         self._act_show_fit_dock = _act(
             view_menu, "Show Fit Parameters Panel",
             lambda _checked: self.toggle_fit_params_dock(), "Ctrl+J", checkable=True)
@@ -10047,10 +10052,45 @@ class ViewerWindow(QMainWindow):
 
         # ── 7. Help ──────────────────────────────────────────────────────────
         help_menu = menu_bar.addMenu("Help")
+        self._menus['Help'] = help_menu
         _act(help_menu, "Keyboard & Mouse Shortcuts…", self._show_shortcuts_dialog)
         _act(help_menu, "About HyperCube", self._show_about_dialog, role=QAction.AboutRole)
 
+        self._load_local_extensions()
         return menu_bar
+
+    def add_menu_action(self, menu, text, slot, needs_fit=False):
+        """Add an action to a top menu ('File', 'Cube', 'Fit', …) — for local
+        extensions. In File it goes above Quit; `needs_fit` keeps it disabled
+        until a cube fit exists."""
+        act = QAction(text, self)
+        act.triggered.connect(lambda _checked=False: slot())
+        if menu == 'File':
+            self._menus[menu].insertAction(self._act_quit, act)
+        else:
+            self._menus[menu].addAction(act)
+        if needs_fit:
+            self._fit_actions.append(act)
+            act.setEnabled(isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0)
+        return act
+
+    def _load_local_extensions(self):
+        """Optional site-specific additions: if a module `HyperCube_local` can be
+        imported, its `extend(viewer)` is called once the menus exist. It is not
+        part of HyperCube, and a failure in it never stops HyperCube starting."""
+        try:
+            import HyperCube_local
+        except ModuleNotFoundError as e:
+            if e.name != 'HyperCube_local':
+                print(f'HyperCube_local not loaded: {e}')
+            return
+        except Exception as e:
+            print(f'HyperCube_local not loaded: {e!r}')
+            return
+        try:
+            HyperCube_local.extend(self)
+        except Exception as e:
+            print(f'HyperCube_local.extend failed: {e!r}')
 
     def _init_fit_params_dock(self):
         """Create FitParamsWindow and place it in the bottom half of the right-column L-split."""
@@ -11363,7 +11403,6 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         self.bounds_toggle_btn.toggled.connect(self.set_show_param_bounds)
         row.addWidget(self.bounds_toggle_btn)
 
-        self.open_agnpipe_button = None
         return frame
 
     def _build_fit_options_popup(self):
@@ -11489,7 +11528,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         else:
             self.cancel_edit_button.setText('Cancel Edit')
         self._update_solver_summary()
-        self._update_agnpipe_button()
+        self._update_fit_actions()
 
     def _rebuild_region_cards_only(self):
         """Rebuild Spectral Region cards in-place without disturbing spectrum artists."""
@@ -14280,7 +14319,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             print(f"CSV File saved: {file_path}")
 
     def write_cube_fit_csv(self, file_path):
-        """Write the five-section fit CSV (Save Fit (CSV) and Open in AGNPipe share it)."""
+        """Write the five-section fit CSV (Save Cube Fit (CSV) and any local hand-off use it)."""
         global df, df_cont, df_obs, df_fit, df_stellar
         with open(file_path, 'w', newline='') as file:
             writer = csv.writer(file)
@@ -14339,121 +14378,11 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             
             
         
-    def _update_agnpipe_button(self):
-        """Sync fit-dependent menu/toolbar actions whenever df_fit changes."""
+    def _update_fit_actions(self):
+        """Enable the menu actions that need a cube fit whenever df_fit changes."""
         has_fit = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
-        btn = getattr(self, 'open_agnpipe_button', None)
-        if btn is not None:
-            btn.setEnabled(has_fit)
-        vw = getattr(self, 'viewer_window', None)
-        if vw is not None:
-            for attr in ('_act_open_agnpipe', '_act_save_fit_csv', '_act_save_fit_fits'):
-                act = getattr(vw, attr, None)
-                if act is not None:
-                    act.setEnabled(has_fit)
-
-    def open_in_agnpipe(self):
-        """Write the fit CSV + an agnpipe config beside the cube and open agnpipe on it.
-
-        The config is agnpipe's own config.yaml with this source's values filled
-        in (HyperCube_AGNPipe). Geometry is confirmed in a dialog first; for a
-        CiK mock cube the generator's true geometry is prefilled.
-        """
-        global df, df_cont, df_obs, df_fit
-        import subprocess
-        from PyQt5.QtWidgets import QDialogButtonBox, QDoubleSpinBox, QFormLayout
-        import HyperCube_AGNPipe as hca
-        if not (isinstance(df_fit, pd.DataFrame) and len(df_fit) > 0):
-            QMessageBox.information(self, 'Open in AGNPipe', 'Fit the cube (or load a fit) first.')
-            return
-        try:
-            import kcwi_outflow  # noqa: F401  (agnpipe must be importable by this Python)
-        except ImportError:
-            QMessageBox.warning(self, 'Open in AGNPipe',
-                                f'agnpipe (kcwi_outflow) is not installed for\n{sys.executable}\n\n'
-                                'Install it with:  pip install -e agnpipe')
-            return
-        multi = hca.multi_component_lines(df)
-        if multi:
-            answer = QMessageBox.question(
-                self, 'Open in AGNPipe',
-                'agnpipe reads ONE component per line, but these lines share a rest '
-                'wavelength with another line in the model:\n\n  ' + ', '.join(multi) +
-                '\n\nagnpipe would pick one of each pair by name. Continue anyway?',
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                return
-
-        vw = self.viewer_window
-        cube_path = getattr(vw, 'fits_path', None)
-        cube_path = cube_path if cube_path and os.path.exists(cube_path) else None
-        mock = hca.mock_geometry(cube_path) if cube_path else None
-        name = str(df_obs.loc[0, 'sourcename']).strip() if len(df_obs) else ''
-        if mock and (not name or name.lower() == 'nan'):
-            name = mock['name']
-        if mock:
-            nucleus, inc, pa, kpp = mock['nucleus'], mock['inclination_deg'], mock['pa_deg'], mock['kpc_per_pix']
-        else:
-            nucleus = hca.nucleus_from_cube(FITS_DATA) if FITS_DATA is not None else (0., 0.)
-            inc, pa, kpp = 45.0, 0.0, None
-        stellar_region = hca.stellar_region_index(df_cont)
-
-        # ── confirm the geometry (agnpipe cannot read it from the cube) ──
-        dlg = QDialog(self)
-        dlg.setWindowTitle('Open in AGNPipe')
-        form = QFormLayout(dlg)
-        note = QLabel(('CiK mock cube: true geometry and scale from the generator.' if mock else
-                       'Nucleus = white-light peak. Inclination / PA are not in the cube: set them.')
-                      + ('' if stellar_region is not None else
-                         '\nNo stellar continuum in this fit: agnpipe rotation model set to "none".'))
-        note.setWordWrap(True)
-        form.addRow(note)
-        def _spin(value, lo, hi, step, tip):
-            w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(2); w.setSingleStep(step)
-            w.setValue(float(value)); w.setToolTip(tip); return w
-        ny, nx = (FITS_DATA.shape[-2:] if FITS_DATA is not None else (10000, 10000))
-        sx = _spin(nucleus[0], -1, nx, 0.5, '0-based spaxel x (column) of the nucleus')
-        sy = _spin(nucleus[1], -1, ny, 0.5, '0-based spaxel y (row) of the nucleus')
-        si = _spin(inc, 0, 90, 1, 'Disk inclination for deprojected radii (0 = face-on)')
-        sp_ = _spin(pa, 0, 180, 1, 'Disk major-axis PA, degrees counter-clockwise from +x (agnpipe convention)')
-        skpc = QLineEdit('' if kpp is None else f'{kpp:.6g}')
-        skpc.setPlaceholderText('blank = from cosmology, z and the WCS')
-        skpc.setToolTip('kpc per spaxel override; leave blank for real cubes')
-        pin = QCheckBox('Pin kinemetry to this inclination / PA')
-        pin.setChecked(bool(mock))
-        pin.setEnabled(stellar_region is not None)
-        form.addRow('Nucleus x [spaxel]', sx)
-        form.addRow('Nucleus y [spaxel]', sy)
-        form.addRow('Inclination [deg]', si)
-        form.addRow('PA [deg, CCW from +x]', sp_)
-        form.addRow('kpc / spaxel', skpc)
-        form.addRow(pin)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject)
-        form.addRow(buttons)
-        if dlg.exec_() != QDialog.Accepted:
-            return
-        try:
-            kpp_txt = skpc.text().strip()
-            kpp_val = float(kpp_txt) if kpp_txt else None
-            z = _safe_float(df_obs.loc[0, 'redshift']) if len(df_obs) else np.nan
-            R = _safe_float(df_obs.loc[0, 'resolvingpower']) if len(df_obs) else np.nan
-            cfg = hca.build_config(name=name or 'source', csv_path='.', z=z, resolving_power=R,
-                                   nucleus=(sx.value(), sy.value()), inclination_deg=si.value(),
-                                   pa_deg=sp_.value(), kpc_per_pix=kpp_val,
-                                   stellar_region=stellar_region,
-                                   pin_kinemetry=pin.isChecked() and stellar_region is not None)
-            csv_path, cfg_path = hca.handoff_paths(cube_path, name)
-            cfg['source']['csv'] = str(csv_path.resolve())
-            hca.validate_with_agnpipe(cfg)
-            self.write_cube_fit_csv(str(csv_path))
-            cfg_path = hca.write_config(cfg, cfg_path)
-        except (ValueError, OSError) as exc:
-            QMessageBox.warning(self, 'Open in AGNPipe', str(exc))
-            return
-        subprocess.Popen(hca.launch_command(cfg_path, sys.executable), cwd=str(cfg_path.parent))
-        print(f'AGNPipe: wrote {csv_path}\n         and {cfg_path}; launching agnpipe.')
-        self.statusBar().showMessage(f'Opened agnpipe on {cfg_path.name}', 8000)
+        for act in getattr(getattr(self, 'viewer_window', None), '_fit_actions', ()):
+            act.setEnabled(has_fit)
 
     def load_cube_fit(self):
         global df, df_cont, df_fit, df_obs, viewing_fit, df_stellar
@@ -14622,7 +14551,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         (defaults to the first fitted spaxel for backward compatibility).
         """
         global df, df_cont, df_fit, df_obs, viewing_fit
-        self._update_agnpipe_button()
+        self._update_fit_actions()
         self.buttons_dict.clear()
         # Clear existing frames
         for i in reversed(range(self.scroll_layout.count())):  # reverse to avoid index shift
@@ -16884,7 +16813,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
         # Any fit map on screen is now stale — re-render it from the new df_fit.
         self.refresh_displayed_map()
-        self._update_agnpipe_button()
+        self._update_fit_actions()
 
         print("Fitting complete for entire cube.")
 

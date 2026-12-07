@@ -92,14 +92,19 @@ Qt-free), the Sky Layers window (*Cube → Background Image & WCS Alignment…*)
 - Opening a 2-D FITS file after a session crashed the program; such files are now refused
   before any state changes.
 
-### Experimental (needs components not in this repository)
+### Experimental (needs a component not in this repository)
 
 - **CiK prior** (`HyperCube_prior.py`, *Fit* menu and `--cik-prior` / `--cik-lambda` in
   the batch): a learned context prior. Needs torch, zuko and a model bundle; without
   them the control is greyed out. Outputs made with it carry a `_cik` stem and `cik_*`
   columns.
-- **Open in AGNPipe** (`HyperCube_AGNPipe.py`): writes the fit CSV and an agnpipe config
-  beside the cube and launches agnpipe, which must be installed separately.
+
+### Added — local extensions
+
+- If a module `HyperCube_local` can be imported, its `extend(viewer)` is called once the
+  menus exist and can add items with `viewer.add_menu_action(menu, text, slot,
+  needs_fit=...)`. It is not part of HyperCube, and a failure in it never stops
+  HyperCube starting.
 
 ### Output format
 
@@ -617,7 +622,7 @@ carries the per-galaxy facts; **expansion** combines them.
   intrinsic`, so an observed-frame fit CSV cannot be misread as one.
 - **Templates state intrinsic σ; expansion adds the LSF in quadrature** at each
   line's own observed wavelength. Fit output is unchanged — `sigma_fit` remains
-  the observed width — so `agnpipe` and existing scripts are untouched.
+  the observed width — so existing scripts are untouched.
 - **Coverage dropping is audited, not silent.** Lines and regions outside a
   cube's range are dropped, `Line_ID` renumbered, dangling constraints removed
   by name, and K-groups re-anchored or cleared — each with a reason in an

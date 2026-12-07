@@ -17,8 +17,8 @@ CORRELATED between neighbours (a patch can be wrong together, which on a map loo
 like structure), and the effective spatial resolution coarsens. `nbavg_self_frac`
 says how much of each value is the spaxel's own.
 
-Applied IN PLACE with the originals kept in `<column>_ordinary`, so maps, CSV export
-and the agnpipe hand-off see the averaged values; `revert` restores them exactly.
+Applied IN PLACE with the originals kept in `<column>_ordinary`, so maps and CSV export
+see the averaged values; `revert` restores them exactly.
 Velocity and centroid are kept consistent (the centroid is rescaled with the velocity).
 """
 from __future__ import annotations

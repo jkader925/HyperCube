@@ -28,7 +28,7 @@ Development of HyperCube was funded in part by NSF Grant AST-2536603.
 - **KCWI resolving power now comes from measured sky-line widths, not the header.** The DRP's `SPECRES` (R ≈ 2025 for RH2) is 2.7–3.3× broader than any sky line in the same cubes, and nothing in a spectrum can be narrower than the instrument. Measured Gaussian FWHM: **RH2 1.27 Å, RH1 1.04 Å, BH3 0.84 Å** (BH1/BH2 keep the header value). This changes the template broadening in pPXF fits and the instrumental σ that templates add, for KCWI cubes.
 - **[O II] density doublet in Smart Constraints constrained the wrong ratio.** *Fix* mode pinned 3729/3726 at 0.67 (nₑ ≈ 1700 cm⁻³) instead of the low-density 1.5, and *float* mode could not reach densities above ~1700 cm⁻³. [S II] was unaffected. **Re-run [O II] fits made with Smart Constraints.**
 
-*Experimental, not yet usable from this repository:* the **CiK prior** (a learned spatial prior) and **Open in AGNPipe** are in the menus, but need a model bundle and the `agnpipe` package, which are not yet released. Without them the CiK control is greyed out and *Open in AGNPipe* says agnpipe is not installed.
+*Experimental, not yet usable from this repository:* the **CiK prior** (a learned spatial prior) is in the *Fit* menu, but needs a model bundle that is not yet released. Without one the control is greyed out.
 
 ### Also in v0.5.1
 

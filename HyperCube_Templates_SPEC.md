@@ -88,7 +88,7 @@ meaningful under this rule: an intrinsic floor of 20 km/s becomes an observed
 floor of ~71 km/s at Hβ, correctly forbidding a fit narrower than the LSF.
 
 **Fit output is unchanged** — `sigma_fit` stays the raw observed Gaussian width
-in Å, exported in km/s, exactly as today. `agnpipe` and existing scripts must not
+in Å, exported in km/s, exactly as today. Existing downstream scripts must not
 need to change. Deconvolved output columns are an explicit non-goal (§10).
 
 ### 2.3 Coverage dropping is load-bearing, not a nicety
@@ -395,7 +395,7 @@ the CiK precedent (spec is the authority; CLAUDE.md is orientation).
 ## 10. Explicit non-goals (for now)
 
 - **No deconvolved σ in the output.** Fit products keep today's observed-width
-  schema so `agnpipe` is untouched. Revisit once templates are in use.
+  schema so downstream scripts are untouched. Revisit once templates are in use.
 - **No KCWI expansion in v1.** The `instrument` field and the LSF module are
   designed so the KCWI-blue/red modes drop in later; do not build them now.
 - **No new fitting algorithm, noise model, or quality metric.**
