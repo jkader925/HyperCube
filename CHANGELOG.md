@@ -64,6 +64,8 @@ Qt-free), the Sky Layers window (*Cube → Background Image & WCS Alignment…*)
   velocity (and centroid), σ and optionally amplitude become an S/N²-weighted average
   with its 8 neighbours, weight `k` on the neighbours (default 0.1). Applied in place,
   originals kept in `<col>_ordinary`; *Revert* is exact.
+- New logo and app icon (`docs/hypercube_logo_{light,dark}.png`, `hypercube_icon.png`,
+  `hypercube_icon.icns`), with transparent backgrounds; the app sets its window / Dock icon.
 - An uncaught error in a click or menu action no longer aborts the program: it is shown
   once per distinct error, with a *Save Session…* button, and printed in the terminal.
 

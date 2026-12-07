@@ -1,7 +1,7 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" width="100%" srcset="https://github.com/user-attachments/assets/223adf80-8792-454e-ad99-94bbef751a5c">
-    <img width="100%" alt="auto light/dark mode" src="https://github.com/user-attachments/assets/2e03646a-c6d5-444f-bcf6-bf43dfd4dd5c">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hypercube_logo_dark.png">
+    <img width="420" alt="HyperCube logo: a tesseract with a spectrum drawn out of one spaxel" src="docs/hypercube_logo_light.png">
   </picture>
 </div>
 
@@ -18,6 +18,7 @@ Development of HyperCube was funded in part by NSF Grant AST-2536603.
 ## What's New in v0.6.0
 
 - **Sky Layers: images and catalogs behind the cube.** The single background image is now a stack of any number of layers, each with its own opacity, display settings and place in the stack (the cube is a layer too). Add any all-sky survey covering your target (the list Aladin shows, from γ-rays to radio), individual observations from **MAST (HST, JWST, …), ESO, IRSA, Chandra and HEASARC**, a FITS image from disk, or **catalog sources** from SIMBAD, NED, Gaia, Pan-STARRS, SDSS, 2MASS, AllWISE, GALEX, Chandra, XMM, FIRST, NVSS or any VizieR table. Images are fetched at their own resolution (up to 8× finer than the cube), stay registered when you rotate or flip the view, and are saved inside the session. Hover a catalog marker for a summary, click it for the full entry. A per-layer shift corrects an image whose own astrometry is off, separately from the shift that corrects the cube's WCS. See [Sky Layers: imaging and catalogs](#sky-layers-imaging-and-catalogs).
+- **A new logo and app icon:** a hypercube with one spaxel's spectrum drawn out of it.
 - **A reorganised window.** Every action is now in a menu bar laid out in workflow order (**File, Cube, Model, Fit, Maps, View, Help**), so cube tools such as Self-Sky, Measurement Errors and Mask Spaxels are reachable before the Fit Parameters panel is opened. The cube view has a **Map** switcher (white light, quality maps, each line's amplitude / centroid / velocity / σ, stellar V and σ), zoom buttons, a Mask toggle and the Hover/Lock switch. The spectrum view shows the drawing tools with their keys (**D:Lin, S:Spline, P:Poly, G:Line, C:Chan**) and a **±Res** toggle for the residual strip. New dark theme; colorbars and axis labels no longer get cut off when the window is resized; *Help → Keyboard & Mouse Shortcuts* lists every key. A panel dragged shut leaves a grab bar, and *View → Reset Panel Layout* brings it back.
 - **Faster fitting and hovering.** Constraint expressions (K-group ties, doublet ratios) run as compiled code instead of being re-interpreted for every evaluation, with bit-identical values: 1.22× faster on a two-component Hα+[N II]+[S II] cube. Hovering over a fitted cube no longer refits the stellar continuum on each spaxel's first visit, and redraws only what changed. The default number of worker processes is all CPUs but one, in both the GUI and the batch.
 - **Neighbour Average** (*Fit* menu) replaces each spaxel's fitted velocity, σ and optionally amplitude by an S/N²-weighted average with its eight neighbours. The originals are kept, *Revert* is exact, and the dialog warns that it correlates errors between neighbours and blurs structure.

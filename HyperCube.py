@@ -5513,7 +5513,7 @@ class ViewerWindow(QMainWindow):
             logo_path = resource_path('hypercube_logo.png')
             logo = plt.imread(logo_path)
             # Place logo in a centred inset axes so it scales with the window
-            logo_ax = fig.add_axes([0.25, 0.2, 0.5, 0.5])
+            logo_ax = fig.add_axes([0.2, 0.2, 0.6, 0.6])
             logo_ax.imshow(logo)
             logo_ax.axis('off')
         except Exception:
@@ -18851,6 +18851,11 @@ def main():
         app = QApplication(sys.argv)
         init_ui_scale(app)
         load_stylesheet(app, 'QDarkOrange_style.qss')
+        try:                     # Dock / taskbar / window icon
+            from PyQt5.QtGui import QIcon
+            app.setWindowIcon(QIcon(resource_path('hypercube_icon.png')))
+        except Exception as e:
+            print(f"App icon not set: {e}")
         
         
         print("Application starting...")
@@ -18863,15 +18868,21 @@ def main():
             if not os.path.exists(image_path):
                 raise FileNotFoundError(f"Image not found at: {image_path}")
             
-            pixmap = load_pixmap(image_path)
-            pixmap = pixmap.scaled(400, 300, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            logo = load_pixmap(image_path).scaled(400, 340, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            # The logo is transparent: give the splash the app's own dark background.
+            pixmap = QPixmap(logo.width() + 48, logo.height() + 48)
+            pixmap.fill(QtGui.QColor('#14171f'))
+            from PyQt5.QtGui import QPainter
+            painter = QPainter(pixmap)
+            painter.drawPixmap(24, 24, logo)
+            painter.end()
             print("Image loaded successfully")
             
         except Exception as e:
             print(f"Image loading failed: {str(e)}")
             # Fallback to blank pixmap
             pixmap = QPixmap(400, 300)
-            pixmap.fill(Qt.white)
+            pixmap.fill(QtGui.QColor('#14171f'))
         
         
         # Show splash screen

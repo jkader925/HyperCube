@@ -5,7 +5,7 @@ a = Analysis(
     ['hypercube.py'],
     pathex=[],
     binaries=[],
-    datas=[('hypercube_logo.png', '.'), ('QDarkOrange_style.qss', '.'), ('LineLibrary.csv', '.')],
+    datas=[('hypercube_logo.png', '.'), ('hypercube_icon.png', '.'), ('QDarkOrange_style.qss', '.'), ('LineLibrary.csv', '.')],
     hiddenimports=[
         'astroquery',
         'astroquery.ipac.ned',
@@ -52,6 +52,6 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name='hypercube.app',
-    icon='hypercube_logo.ico',
+    icon='hypercube_icon.icns',
     bundle_identifier='com.justinkader.hypercube',
 )
