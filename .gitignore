@@ -22,3 +22,6 @@ dist/
 
 # Keep small example/config CSVs explicitly if needed by un-ignoring, e.g.:
 # !example_config.csv
+
+# Test suites stay local (not published)
+test_*.py
