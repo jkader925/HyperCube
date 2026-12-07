@@ -3507,6 +3507,23 @@ class ViewerWindow(QMainWindow):
 
         return int(round(x_orig)), int(round(y_orig))
 
+    def _cube_display_xy(self, x, y):
+        """Original cube (x, y) -> where that spaxel is drawn after rotate / flip
+        (the inverse of _cube_transform_coords). Every marker placed on the cube
+        must go through this, or it lands on another spaxel once the view turns."""
+        xd, yd = hcsky.view_points([x], [y], self._sky_view())
+        return float(xd[0]), float(yd[0])
+
+    def _cube_view_2d(self, arr):
+        """A (ny, nx[, c]) array in original orientation, rotated / flipped like
+        the displayed image."""
+        return hcsky.view_image(np.asarray(arr), (0, 1, 0, 1), self._sky_view())[0]
+
+    def _place_spaxel_box(self, rect, x, y):
+        """Put a 1×1 spaxel marker on original-cube spaxel (x, y)."""
+        xd, yd = self._cube_display_xy(x, y)
+        rect.set_xy((xd - 0.5, yd - 0.5))
+
     def _cube_redraw_transformed(self):
         """Redraw the cube image with the current transform + toolbar settings."""
         img = self._cube_get_transformed_data()
@@ -5569,7 +5586,7 @@ class ViewerWindow(QMainWindow):
                 
                 # Update red rectangle position (drawn by the blit in
                 # update_spaxel_overlay, not by a full canvas redraw)
-                self.red_rect.set_xy((x - 0.5, y - 0.5))
+                self.red_rect.set_xy((_xd - 0.5, _yd - 0.5))
                 self.red_rect.set_visible(True)
 
                 # Always update the spaxel info overlay on the image
@@ -6536,7 +6553,7 @@ class ViewerWindow(QMainWindow):
                 self.current_spaxel = disp_xy
                 self.update_spectrum_panel(self.get_spectrum_at_spaxel(disp_xy[0], disp_xy[1]))
                 if hasattr(self, 'red_rect') and self.red_rect is not None:
-                    self.red_rect.set_xy((disp_xy[0] - 0.5, disp_xy[1] - 0.5))
+                    self._place_spaxel_box(self.red_rect, disp_xy[0], disp_xy[1])
                     self.red_rect.set_visible(True)
             except Exception as e:
                 print(f'Session: spectrum display issue: {e}')
@@ -7054,6 +7071,8 @@ class ViewerWindow(QMainWindow):
         if not getattr(self, '_cbar_label', None):
             return ''
         vals = getattr(self, '_display_values', None)
+        if x is not None and y is not None:     # original spaxel -> displayed pixel
+            x, y = (int(round(v)) for v in self._cube_display_xy(x, y))
         if (x is not None and y is not None and vals is not None
                 and getattr(vals, 'ndim', 0) == 2
                 and 0 <= y < vals.shape[0] and 0 <= x < vals.shape[1]):
@@ -7902,8 +7921,7 @@ class ViewerWindow(QMainWindow):
                     if self.current_spaxel is not None:
                         self._init_guess_spaxel = (int(self.current_spaxel[0]), int(self.current_spaxel[1]))
                         if self._blue_rect is not None:
-                            self._blue_rect.set_xy((self._init_guess_spaxel[0] - 0.5,
-                                                    self._init_guess_spaxel[1] - 0.5))
+                            self._place_spaxel_box(self._blue_rect, *self._init_guess_spaxel)
                             self._blue_rect.set_visible(True)
                             self.canvas.draw_idle()
 
@@ -8254,8 +8272,7 @@ class ViewerWindow(QMainWindow):
         if self.current_spaxel is not None:
             self._init_guess_spaxel = (int(self.current_spaxel[0]), int(self.current_spaxel[1]))
             if self._blue_rect is not None:
-                self._blue_rect.set_xy((self._init_guess_spaxel[0] - 0.5,
-                                        self._init_guess_spaxel[1] - 0.5))
+                self._place_spaxel_box(self._blue_rect, *self._init_guess_spaxel)
                 self._blue_rect.set_visible(True)
                 self.canvas.draw_idle()
 
@@ -8314,7 +8331,8 @@ class ViewerWindow(QMainWindow):
         self._edited_overlay_patches = []
         if getattr(self, '_edited_overlay_on', False) and getattr(self, 'ax', None) is not None:
             for (x, y) in spaxel_overrides.keys():
-                rect = patches.Rectangle((x - 0.5, y - 0.5), 1, 1,
+                xd, yd = self._cube_display_xy(x, y)
+                rect = patches.Rectangle((xd - 0.5, yd - 0.5), 1, 1,
                                          linewidth=1.0, edgecolor='#4fc3f7',
                                          facecolor='#4fc3f7', alpha=0.30, zorder=6)
                 self.ax.add_patch(rect)
@@ -8355,8 +8373,10 @@ class ViewerWindow(QMainWindow):
                 ok = (xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny)
                 rgba[ys[ok], xs[ok], 3] = 0.15 + 0.25*np.nan_to_num(frac[ok], nan=1.0)
                 xl, yl = ax.get_xlim(), ax.get_ylim()
+                rgba = self._cube_view_2d(rgba)
+                vy, vx = rgba.shape[:2]
                 self._prior_overlay_artist = ax.imshow(
-                    rgba, origin='lower', extent=(-0.5, nx - 0.5, -0.5, ny - 0.5),
+                    rgba, origin='lower', extent=(-0.5, vx - 0.5, -0.5, vy - 0.5),
                     interpolation='nearest', zorder=6, aspect=ax.get_aspect())
                 ax.set_xlim(xl); ax.set_ylim(yl)
         if redraw and getattr(self, 'canvas', None) is not None:
@@ -8461,8 +8481,7 @@ class ViewerWindow(QMainWindow):
         if self.current_spaxel is not None:
             self._init_guess_spaxel = (int(self.current_spaxel[0]), int(self.current_spaxel[1]))
             if self._blue_rect is not None:
-                self._blue_rect.set_xy((self._init_guess_spaxel[0] - 0.5,
-                                        self._init_guess_spaxel[1] - 0.5))
+                self._place_spaxel_box(self._blue_rect, *self._init_guess_spaxel)
                 self._blue_rect.set_visible(True)
                 self.canvas.draw_idle()
 
@@ -8801,8 +8820,7 @@ class ViewerWindow(QMainWindow):
         if self.current_spaxel is not None:
             self._init_guess_spaxel = (int(self.current_spaxel[0]), int(self.current_spaxel[1]))
             if self._blue_rect is not None:
-                self._blue_rect.set_xy((self._init_guess_spaxel[0] - 0.5,
-                                        self._init_guess_spaxel[1] - 0.5))
+                self._place_spaxel_box(self._blue_rect, *self._init_guess_spaxel)
                 self._blue_rect.set_visible(True)
                 self.canvas.draw_idle()
 
@@ -9188,6 +9206,8 @@ class ViewerWindow(QMainWindow):
         # applied to every displayed field (white-light or any parameter /
         # quality map) so masked spaxels read as NaN (transparent).
         _smask = getattr(self, '_spaxel_mask', None)
+        if _smask is not None and getattr(self, '_applying_transform', False):
+            _smask = self._cube_view_2d(_smask)      # the image arrives rotated / flipped
         if _smask is not None and hasattr(image, 'shape') \
                 and image.ndim == 2 and _smask.shape == image.shape:
             image = np.where(_smask, np.nan, image)
@@ -9294,7 +9314,7 @@ class ViewerWindow(QMainWindow):
         _cur = getattr(self, 'current_spaxel', None)
         if _cur is not None:
             try:
-                self.red_rect.set_xy((int(_cur[0]) - 0.5, int(_cur[1]) - 0.5))
+                self._place_spaxel_box(self.red_rect, int(_cur[0]), int(_cur[1]))
                 self.red_rect.set_visible(True)
             except (TypeError, ValueError, IndexError):
                 pass
@@ -9303,7 +9323,7 @@ class ViewerWindow(QMainWindow):
         # Restore blue rect position if an init-guess spaxel was previously set
         if getattr(self, '_init_guess_spaxel', None) is not None:
             _ix, _iy = self._init_guess_spaxel
-            self._blue_rect.set_xy((_ix - 0.5, _iy - 0.5))
+            self._place_spaxel_box(self._blue_rect, _ix, _iy)
             self._blue_rect.set_visible(True)
 
         # Overlay text for spaxel info (top-left corner of the image axes)
@@ -9364,6 +9384,7 @@ class ViewerWindow(QMainWindow):
         self.clear_mask_preview()
         if keep_field is None or getattr(self, 'ax', None) is None:
             return
+        keep_field = self._cube_view_2d(keep_field)
         try:
             self._mask_preview_cs = self.ax.contour(
                 keep_field, levels=[0.5], colors='#4fc3f7', linewidths=1.5)
@@ -9386,7 +9407,7 @@ class ViewerWindow(QMainWindow):
         self.clear_mask_preview()
         if keep_field is None or getattr(self, 'ax', None) is None:
             return
-        field = np.asarray(keep_field, dtype=float)
+        field = self._cube_view_2d(np.asarray(keep_field, dtype=float))
         try:
             # hatch.linewidth is consulted at DRAW time, not at creation, so it
             # cannot be set-and-restored around the call; it is set once here.
@@ -15026,7 +15047,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         # Blue box marks the spaxel under edit
         vw._init_guess_spaxel = (cx, cy)
         if vw._blue_rect is not None:
-            vw._blue_rect.set_xy((cx - 0.5, cy - 0.5))
+            vw._place_spaxel_box(vw._blue_rect, cx, cy)
             vw._blue_rect.set_visible(True)
             vw.canvas.draw_idle()
 
