@@ -51,6 +51,7 @@ The full history is in [CHANGELOG.md](CHANGELOG.md).
    - [Adjusting Model Parameters Interactively](#adjusting-model-parameters-interactively)
    - [Per-Spaxel Fit Correction](#per-spaxel-fit-correction)
    - [Saving and Restoring Sessions](#saving-and-restoring-sessions)
+   - [Sky Layers: imaging and catalogs](#sky-layers-imaging-and-catalogs)
    - [Relational Constraints](#relational-constraints)
 4. [Fitting Techniques](#fitting-techniques)
    - [Relational constraints & kinematic groups](#relational-constraints--kinematic-groups)
@@ -266,6 +267,24 @@ Per-spaxel edits are remembered and reloaded whenever you lock back onto that sp
 ### Saving and Restoring Sessions
 
 The entire tool state — cube, model, fits, per-spaxel edits, stellar results, and display/background settings — can be saved to a `.hcsession` file with **Save Session** and restored later with **Load Session**, so you can close HyperCube and resume exactly where you left off.
+
+### Sky Layers: imaging and catalogs
+
+`Cube → Background Image…` opens the **Sky Layers** window, which puts other images and catalog sources under or over the cube, lined up by their sky coordinates. It needs an internet connection; everything fetched is kept in `~/.hypercube/sky_cache`, and layers are saved inside the session, so a saved session reopens offline.
+
+**Adding layers**
+
+- **Browse all surveys covering this field…** lists every all-sky survey with data at your target, from γ-rays to radio (the list Aladin shows).
+- **Archive images of this target…** searches MAST (HST, JWST, …), ESO, IRSA, Chandra and HEASARC for individual observations. Where the archive allows it, only the part covering your field is downloaded.
+- **Local FITS…** adds an image from your disk; a cube is shown as white light.
+- **Catalog sources in this field…** draws markers from SIMBAD, NED, Gaia, Pan-STARRS, SDSS, 2MASS, AllWISE, GALEX, Chandra, XMM, FIRST, NVSS, or any VizieR table covering the field. Hover a marker for a summary, click it for the full entry, and export the table as CSV. A `0` means that service has nothing there; `✗ no answer` means it could not be reached.
+
+**Arranging them.** Each layer has its own visibility and opacity; drag `⠿` (or use ▲ ▼) to reorder. The cube is a layer too, and catalogs always stay above images. While the window is open, left-dragging in the cube view changes the brightness and contrast of the selected image. *Resolution: Native* keeps an image's own pixels, up to 8× finer than the cube's.
+
+**Lining things up.** There are two shifts, for two different problems:
+
+- **All layers** — the *cube's* coordinates are off. This is the shift **Write to cube WCS** and **Export alignment** use.
+- **Only the selected layer** — that *image's* coordinates are off. It is never written to the cube. Archival HST images can be off by an arcsecond or so (1.3″ at Mrk 273): check one against Gaia or Pan-STARRS sources before registering a cube to it.
 
 ### Relational Constraints
 

@@ -43,6 +43,8 @@ def serial_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec, n_wo
     t = time.perf_counter()
     for k in range(min(N, len(gated))):
         r, s = HF._worker_fit_one((int(gated[k][0]), int(gated[k][1]), float(ras[k]), float(decs[k])))
+        for _s in s:
+            _s.pop(HF.STELLAR_BASELINE_KEY, None)   # as run_pool does by default
         rows += r; srows += s
     print(f"serial: {min(N, len(gated))} spaxels in {time.perf_counter() - t:.1f} s")
     for m in (shm, err_shm):

@@ -96,10 +96,14 @@ def shift_line_centroids(params, v_kms):
     return out
 
 
+STELLAR_BASELINE_KEY = '_stellar_baseline'   # (first channel index, float32 array)
+
+
 def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
              n_workers, err_cube=None, sigma_label=None, sequential=False,
              max_nfev=512, stellar_specs=(), stellar_mask=None,
-             progress_cb=None, is_cancelled=None, seed_vel=None, prior_spec=None):
+             progress_cb=None, is_cancelled=None, seed_vel=None, prior_spec=None,
+             keep_stellar_baselines=False):
     """Fit `gated` spaxels across a process pool. Returns `(line_rows, stellar_rows)`.
 
     Lifted out of `FitParamsWindow._fit_cube_parallel`; the only things that
@@ -120,6 +124,10 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
     `prior_spec` (HyperCube_prior.Bundle.prior_spec) turns the CiK prior on:
     workers load the bundle once in `_worker_init` and bind each spaxel's
     precomputed context. None leaves every task exactly as before.
+
+    `keep_stellar_baselines=True` leaves each stellar row's subtracted baseline
+    under STELLAR_BASELINE_KEY (the GUI draws it on hover instead of re-running
+    pPXF); by default it is removed, so stellar rows are plain scalars.
     """
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -181,6 +189,9 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
                         print(f'worker task error: {type(e).__name__}: {e}')
                         rows, srows = [], []
                     line_rows.extend(rows)
+                    if not keep_stellar_baselines:
+                        for _s in srows:
+                            _s.pop(STELLAR_BASELINE_KEY, None)
                     stellar_rows.extend(srows)
                     done += 1
                     if progress_cb is not None and (done % 16 == 0 or done == total):
@@ -1049,13 +1060,20 @@ def _worker_fit_one(task):
         if kin is not None:
             stellar_baseline = stellar_baseline + base
             stellar_kin[kin['region_ID']] = kin
-            stellar_rows.append({
+            row = {
                 'spaxel_x': i, 'spaxel_y': j, 'region_ID': kin['region_ID'],
                 'RA': float(ra), 'Dec': float(dec),
                 'stellar_V': kin['V'], 'stellar_sigma': kin['sigma'],
                 'stellar_h3': kin['h3'], 'stellar_h4': kin['h4'],
                 'stellar_scale': kin['scale'], 'stellar_chi2': kin['chi2'],
-                'success': True})
+                'success': True}
+            # The baseline this fit subtracted, over its region only (float32,
+            # ~6 kB): lets the GUI draw a spaxel's stellar continuum without
+            # re-running pPXF. run_pool strips it unless asked to keep it.
+            idx = np.flatnonzero((wl >= prep['fit_range'][0]) & (wl <= prep['fit_range'][1]))
+            if idx.size:
+                row[STELLAR_BASELINE_KEY] = (int(idx[0]), base[idx[0]:idx[-1] + 1].astype(np.float32))
+            stellar_rows.append(row)
 
     prior = None
     if _W.get('prior_spec') is not None:

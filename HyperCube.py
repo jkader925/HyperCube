@@ -31,6 +31,7 @@ import warnings
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import matplotlib.patches as patches
+from matplotlib.lines import Line2D
 
 from astropy.io import fits
 from astropy.wcs import WCS
@@ -43,8 +44,8 @@ from astropy.io.fits.verify import VerifyWarning
 # through astropy's logger visibly stalls cube ingest.
 warnings.filterwarnings('ignore', category=VerifyWarning)
 
-from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QEventLoop, QEvent, QObject, QPoint, pyqtSignal
+from PyQt5 import QtWidgets, QtGui
+from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QEventLoop, QEvent, QObject, QPoint, pyqtSignal, QThread
 from PyQt5.QtWidgets import (
     QVBoxLayout, QPushButton, QLineEdit, QScrollArea, QGridLayout,
     QWidget, QLabel, QFrame, QMenu, QTextEdit, QMainWindow,
@@ -62,6 +63,9 @@ import HyperCube_fit  # Qt-free per-spaxel fit kernel (shared by serial + parall
 import HyperCube_Noise  # Qt-free variance/error-cube discovery + empirical noise
 import HyperCube_LSF    # Qt-free instrument line-spread functions
 import HyperCube_Templates as hct  # Qt-free rest-frame model templates
+import HyperCube_Sky as hcsky  # Qt-free Sky Layers: layer stack, geometry, HiPS cutouts
+import HyperCube_SkyArchives as hcarch  # Qt-free archive images + local FITS for Sky Layers
+import HyperCube_SkyCatalogs as hccat  # Qt-free catalog sources (SIMBAD, NED, Gaia, VizieR…)
 import HyperCube_Quality as hcq  # Qt-free fit-quality criteria (Rectify goodness)
 import HyperCube_SmartConstraints as hcsc  # Qt-free auto-constraint/K-group logic
 import HyperCube_SelfSky as hcss  # Qt-free self-sky subtraction (SPEC: HyperCube_SelfSky_SPEC.md)
@@ -212,6 +216,12 @@ spaxel_overrides = {}
 # lines. _STELLAR_LIBS caches prepared TemplateLibrary objects by name.
 global STELLAR_CACHE, _STELLAR_LIBS, df_stellar
 STELLAR_CACHE = {}
+# STELLAR_BASELINES[(x,y,rid)] = (first channel index, float32 baseline over the
+# region): the stellar continuum a PARALLEL cube fit subtracted, kept so the
+# fitted-model overlay draws without re-running pPXF on hover (~170 ms/spaxel).
+# A full STELLAR_CACHE entry is ~62 kB/spaxel; this is ~6 kB. Saved in sessions.
+# Anything that refits a spaxel's stellar continuum must drop its entry here.
+STELLAR_BASELINES = {}
 _STELLAR_LIBS = {}
 # Per-spaxel stellar kinematics results (one row per spaxel) for maps/persistence.
 df_stellar = pd.DataFrame({})
@@ -1833,6 +1843,63 @@ def apply_mpl_qss_style(fig, ax, line, adjust_margins=True):
         fig.subplots_adjust(left=0.10, right=0.96, bottom=0.11, top=0.96)
 
 
+def fit_axes_to_figure(fig, axes, place, pad_px=6, iters=2):
+    """Size the margins so every axis label, tick label and attached colorbar
+    stays inside the canvas, whatever the canvas size.
+
+    Fixed fractional margins (e.g. right=0.96) leave a constant *share* of the
+    width for things whose size is constant in *pixels*: a colorbar and its
+    label slide off a narrow canvas, and y-labels get cut. Instead, measure how
+    far each axes' tight bbox (which includes inset/child axes such as an
+    inset colorbar) overhangs its box, in pixels, and shrink the content
+    rectangle by that much. `place(l, b, r, t)` positions `axes` inside that
+    figure-fraction rectangle. Two passes, because overhangs depend slightly on
+    the box (equal-aspect images, colorbars sized in axes units). ~5 ms; call
+    it on resize, not on every draw.
+    """
+    try:
+        W, H = float(fig.bbox.width), float(fig.bbox.height)
+        if W < 60 or H < 60:
+            return
+        renderer = fig.canvas.get_renderer()
+        l, b, r, t = 0.10, 0.11, 0.96, 0.96
+        for _ in range(iters):
+            place(l, b, r, t)
+            # Bring ticks, labels and colorbars up to date for this size without
+            # rasterising: measured before the canvas has drawn at a new size,
+            # label extents come out ~20 px short and a label gets clipped.
+            # It fires draw_event; _hc_layout_pass tells blit handlers it drew
+            # nothing worth keeping.
+            fig._hc_layout_pass = True
+            try:
+                fig.draw_without_rendering()
+            finally:
+                fig._hc_layout_pass = False
+            ovl = ovr = ovb = ovt = 0.0
+            for ax in axes:
+                if ax is None or not ax.get_visible():
+                    continue
+                ax.apply_aspect()
+                tb = ax.get_tightbbox(renderer)
+                if tb is None:
+                    continue
+                box = ax.get_position(original=True).transformed(fig.transFigure)
+                ovl = max(ovl, box.x0 - tb.x0)
+                ovr = max(ovr, tb.x1 - box.x1)
+                ovb = max(ovb, box.y0 - tb.y0)
+                ovt = max(ovt, tb.y1 - box.y1)
+            l = (ovl + pad_px) / W
+            r = 1.0 - (ovr + pad_px) / W
+            b = (ovb + pad_px) / H
+            t = 1.0 - (ovt + pad_px) / H
+            if r - l < 0.15 or t - b < 0.15:     # canvas too small to honour labels
+                l, r = min(l, 0.4), max(r, 0.6)
+                b, t = min(b, 0.4), max(t, 0.6)
+        place(l, b, r, t)
+    except Exception as e:
+        print(f"fit_axes_to_figure: {type(e).__name__}: {e}")
+
+
 # ── multi-extension FITS ingest ──────────────────────────────────────────────
 # Structural / bookkeeping cards that must never be inherited from the primary
 # header by an image extension (they describe the *primary* HDU, not this one).
@@ -2228,6 +2295,169 @@ class FrameButton(QPushButton):
         return QSize(0, hint.height())
 
 
+_TREE_BRANCH_QSS = None
+
+
+def _tree_branch_qss():
+    """Stylesheet giving QTreeView legible ▸ / ▾ branch arrows.
+
+    Under the dark theme Qt's default arrows are near-black on near-black. A
+    stylesheet can only use image files for them, so draw two small arrows once
+    into the Sky Layers cache folder and point the stylesheet at them."""
+    global _TREE_BRANCH_QSS
+    if _TREE_BRANCH_QSS is not None:
+        return _TREE_BRANCH_QSS
+    try:
+        folder = hcsky.cache_dir() / 'ui'
+        folder.mkdir(parents=True, exist_ok=True)
+        paths = {}
+        for name, pts in (('closed', [(4, 2), (11, 7), (4, 12)]),
+                          ('open', [(2, 4), (12, 4), (7, 11)])):
+            pm = QPixmap(14, 14)
+            pm.fill(Qt.transparent)
+            qp = QtGui.QPainter(pm)
+            qp.setRenderHint(QtGui.QPainter.Antialiasing)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QtGui.QColor('#f0a030'))   # the theme's orange: legible on dark and light
+            qp.drawPolygon(QtGui.QPolygon([QPoint(x, y) for x, y in pts]))
+            qp.end()
+            path = folder / f'branch_{name}.png'
+            pm.save(str(path))
+            paths[name] = path.as_posix()
+        _TREE_BRANCH_QSS = (
+            "QTreeView::branch:has-children:!has-siblings:closed,"
+            "QTreeView::branch:closed:has-children:has-siblings"
+            f" {{ border-image: none; image: url({paths['closed']}); }}"
+            "QTreeView::branch:open:has-children:!has-siblings,"
+            "QTreeView::branch:open:has-children:has-siblings"
+            f" {{ border-image: none; image: url({paths['open']}); }}")
+    except Exception as e:
+        print(f'Tree arrows: {type(e).__name__}: {e}')
+        _TREE_BRANCH_QSS = ''
+    return _TREE_BRANCH_QSS
+
+
+class _SortItem(QtWidgets.QTreeWidgetItem):
+    """Tree row sorted by the real values in Qt.UserRole (wavelength, arcsec, MB…),
+    not their text. Unknown values (stored as inf) sort last in either direction."""
+
+    def __lt__(self, other):
+        tw = self.treeWidget()
+        col = tw.sortColumn() if tw else 0
+        a, b = self.data(col, Qt.UserRole), other.data(col, Qt.UserRole)
+        if a is None or b is None:
+            return super().__lt__(other)
+        desc = tw is not None and tw.header().sortIndicatorOrder() == Qt.DescendingOrder
+        a_miss = isinstance(a, float) and not np.isfinite(a)
+        b_miss = isinstance(b, float) and not np.isfinite(b)
+        if a_miss != b_miss:
+            return a_miss if desc else b_miss
+        return a < b
+
+
+class _DragGrip(QLabel):
+    """Handle that drags a Sky Layers row to a new place in the stack."""
+
+    def __init__(self, viewer, layer_id):
+        super().__init__('⠿')
+        self._viewer, self._id, self._line = viewer, layer_id, None
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip('Drag to reorder')
+        self.setStyleSheet('color:#94a3b8;')
+
+    def _gap(self, event):
+        """(gap index, y of that gap) under the cursor, in the list of rows."""
+        lay = self._viewer._sky_rows_layout
+        rows = [lay.itemAt(i).widget() for i in range(lay.count()) if lay.itemAt(i).widget() is not None]
+        y = lay.parentWidget().mapFromGlobal(event.globalPos()).y()
+        gap = sum(y > r.geometry().center().y() for r in rows)
+        return gap, (rows[gap].y() - 2 if gap < len(rows) else rows[-1].geometry().bottom() + 1)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        host = self._viewer._sky_rows_layout.parentWidget()
+        self._line = QFrame(host)                  # shows where the row will land
+        self._line.setStyleSheet('background:#ffb347;')
+        self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self._line is None:
+            return
+        host = self._line.parentWidget()
+        _gap, y = self._gap(event)
+        self._line.setGeometry(0, max(0, y), host.width(), 3)
+        self._line.show()
+        self._line.raise_()
+        scroll = host.parentWidget().parentWidget()      # host → viewport → scroll area
+        scroll.ensureVisible(0, host.mapFromGlobal(event.globalPos()).y(), 0, ui_px(20))
+
+    def mouseReleaseEvent(self, event):
+        if self._line is None:
+            return
+        moved = self._line.isVisible()
+        self._line.deleteLater()
+        self._line = None
+        self.setCursor(Qt.OpenHandCursor)
+        if moved:
+            self._viewer.sky.move_to(self._id, self._gap(event)[0])
+            self._viewer._render_sky_layers()
+            self._viewer._sky_refresh_rows()
+
+
+def install_error_handler(viewer):
+    """Keep HyperCube running after an unexpected error in a click or menu action.
+
+    Without a custom sys.excepthook, PyQt5 aborts the whole program. Each distinct
+    error is shown once (an error in a hover would otherwise reopen the message on
+    every mouse move); every one is printed to the terminal."""
+    import traceback
+    seen = set()
+
+    def hook(kind, err, tb):
+        traceback.print_exception(kind, err, tb)
+        if not issubclass(kind, Exception):              # Ctrl-C and friends
+            return
+        app = QApplication.instance()
+        last = traceback.extract_tb(tb)[-1:] if tb else []
+        key = (kind, last[0].filename, last[0].lineno) if last else (kind, str(err))
+        if key in seen or app is None or QThread.currentThread() is not app.thread():
+            return
+        seen.add(key)
+        box = QMessageBox(QMessageBox.Warning, 'Something went wrong',
+                          'That action failed, but HyperCube is still running.\n\n'
+                          'It is a good idea to save your session now, under a new name.',
+                          QMessageBox.Close, viewer)
+        box.setInformativeText(f'{kind.__name__}: {str(err)[:300]}')
+        box.setDetailedText(''.join(traceback.format_exception(kind, err, tb)))
+        save = box.addButton('Save Session…', QMessageBox.AcceptRole)
+        box.setModal(False)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.buttonClicked.connect(lambda b: viewer.save_session() if b is save else None)
+        box.show()
+    sys.excepthook = hook
+
+
+class _BackgroundTask(QThread):
+    """Run one plain function off the GUI thread (network fetches, searches).
+
+    The function must not touch Qt; its return value or error comes back on the
+    GUI thread through `done` / `failed`. A task cannot interrupt a blocking
+    HTTP call, so "cancel" means the caller ignores the result."""
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self._fn())
+        except Exception as e:
+            self.failed.emit(f'{type(e).__name__}: {e}')
+
+
 class ViewerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -2244,11 +2474,11 @@ class ViewerWindow(QMainWindow):
         self._chanmap_active = False   # True while C is held
         # Brightness/contrast drag state
         self._bc_drag_active = False
-        # Background image display settings
-        self._bkg_cmap  = 'gray'
-        self._bkg_scale = 'Linear'
-        self._bkg_brightness = 0.0   # shift: fraction of data range
-        self._bkg_contrast  = 1.0   # scale multiplier on span
+        # Sky Layers (HyperCube_Sky): imaging/catalog layers under and over the
+        # cube, plus the cube's own place and opacity in that stack.
+        self.sky = hcsky.LayerStack()
+        self._sky_artists = []     # artists drawn for sky layers (cleared on re-render)
+        self._cube_artist = None   # the cube image's AxesImage (set by draw_image)
         self._init_guess_spaxel = None   # (x, y) that has interactive init guesses
         self._blue_rect = None            # blue rectangle marking that spaxel
         self._edit_spaxel = None          # (x, y) in single-spaxel edit mode, else None
@@ -2461,13 +2691,30 @@ class ViewerWindow(QMainWindow):
         self.selfsky_badge_lbl.hide()
         cube_hud.addWidget(self.selfsky_badge_lbl)
 
-        self.snr_hud_btn = QPushButton("S/N Gate", self.cube_hud_bar)
-        self.snr_hud_btn.setProperty("cellRole", "hud")
-        self.snr_hud_btn.setCheckable(True)
-        self.snr_hud_btn.setFixedHeight(ui_px(22))
-        self.snr_hud_btn.setToolTip("Show/hide the red S/N fit-gate contour")
-        self.snr_hud_btn.toggled.connect(self.set_snr_contour_visible)
-        cube_hud.addWidget(self.snr_hud_btn)
+        # Zoom out / in (the S/N gate contour toggle lives in View now).
+        for _sym, _tip, _fn in (("−", "Zoom out", self._cube_zoom_out),
+                                ("+", "Zoom in", self._cube_zoom_in)):
+            _zb = QPushButton(_sym, self.cube_hud_bar)
+            _zb.setProperty("cellRole", "hud")
+            _zb.setFixedSize(ui_px(26), ui_px(22))
+            _zb.setToolTip(_tip)
+            _zb.clicked.connect(lambda _c=False, f=_fn: [f(), self.setFocus()])
+            cube_hud.addWidget(_zb)
+            if _sym == "−":
+                self.zoom_out_hud_btn = _zb
+            else:
+                self.zoom_in_hud_btn = _zb
+
+        self.mask_hud_btn = QPushButton("Mask", self.cube_hud_bar)
+        self.mask_hud_btn.setProperty("cellRole", "hud")
+        self.mask_hud_btn.setCheckable(True)
+        self.mask_hud_btn.setEnabled(False)
+        self.mask_hud_btn.setFixedHeight(ui_px(22))
+        self.mask_hud_btn.setToolTip(
+            "Turn the accepted spaxel mask on/off (Maps → Mask Spaxels… to make one).\n"
+            "Off shows every spaxel and lets cube fits use them; the mask is kept.")
+        self.mask_hud_btn.toggled.connect(self.set_spaxel_mask_enabled)
+        cube_hud.addWidget(self.mask_hud_btn)
 
         self.lock_hud_btn = QPushButton("Hover", self.cube_hud_bar)
         self.lock_hud_btn.setProperty("cellRole", "hud")
@@ -2482,6 +2729,11 @@ class ViewerWindow(QMainWindow):
         # Canvas + overlay-style scrollbars
         self.canvas = FigureCanvas(plt.Figure())
         self._init_placeholder_canvas()
+        # Window resizes and splitter drags: re-fit the margins (before the
+        # canvas's own redraw) so the colorbar and labels are never pushed off.
+        self.canvas.mpl_connect('resize_event', lambda _e: self._layout_cube_figure())
+        # Blit background for the hover box/readout (see _cube_blit_overlays).
+        self.canvas.mpl_connect('draw_event', self._on_cube_draw)
 
         canvas_grid = QWidget()
         canvas_grid_layout = QGridLayout(canvas_grid)
@@ -2571,11 +2823,11 @@ class ViewerWindow(QMainWindow):
         # Interactive drawing tool pills (teach shortcuts & highlight active drawing mode)
         self._tool_pills = {}
         for _tkey, _tlbl, _ttip in (
-            ('D', 'D·Lin',    'Linear continuum: move cursor over spectrum and press D at start & end'),
-            ('S', 'S·Spline', 'Spline continuum: press S over spectrum to add knots, Enter to finish'),
-            ('P', 'P·Poly',   'Polynomial continuum: press P at start & end of wavelength range'),
-            ('G', 'G·Line',   'Gaussian line: press G inside a region to place & size a line'),
-            ('C', 'C·Chan',   'Channel map: hold C and drag on spectrum (X / V for sidebands)'),
+            ('D', 'D:Lin',    'Linear continuum: move cursor over spectrum and press D at start & end'),
+            ('S', 'S:Spline', 'Spline continuum: press S over spectrum to add knots, Enter to finish'),
+            ('P', 'P:Poly',   'Polynomial continuum: press P at start & end of wavelength range'),
+            ('G', 'G:Line',   'Gaussian line: press G inside a region to place & size a line'),
+            ('C', 'C:Chan',   'Channel map: hold C and drag on spectrum (X / V for sidebands)'),
         ):
             tb = QPushButton(_tlbl, self.spec_hud_bar)
             tb.setProperty("cellRole", "hud")
@@ -2607,6 +2859,20 @@ class ViewerWindow(QMainWindow):
         self.splitter.setHandleWidth(5)
         self.splitter.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+
+        # Shown on the divider while one side is fully hidden (see
+        # _update_divider_grip). Mouse events pass through to the divider.
+        handle = self.splitter.handle(1)
+        self._divider_grip = QLabel(handle)
+        self._divider_grip.setAlignment(Qt.AlignCenter)
+        self._divider_grip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._divider_grip.setStyleSheet(
+            "background: #f59e0b; color: #14171f; font-weight: bold;")
+        grip_layout = QHBoxLayout(handle)
+        grip_layout.setContentsMargins(0, 0, 0, 0)
+        grip_layout.addWidget(self._divider_grip)
+        self._divider_grip.hide()
+        self.splitter.splitterMoved.connect(lambda *_: self._update_divider_grip())
 
         main_layout.addWidget(self.splitter, stretch=1)
 
@@ -2670,6 +2936,9 @@ class ViewerWindow(QMainWindow):
 
         # Enable mouse tracking for the white-light image
         self.canvas.mpl_connect('motion_notify_event', self.on_mouse_move)
+        self.canvas.mpl_connect('motion_notify_event', self._sky_catalog_hover)
+        self.canvas.mpl_connect('button_press_event', self._sky_catalog_press)
+        self.canvas.mpl_connect('button_release_event', self._sky_catalog_click)
         self.canvas.mpl_connect('scroll_event', self._cube_on_scroll)
         self.canvas.mpl_connect('button_press_event', self._cube_pan_start)
         self.canvas.mpl_connect('button_press_event', self._cube_bc_press)
@@ -2785,17 +3054,34 @@ class ViewerWindow(QMainWindow):
 
         self._cube_scrollbar_updating = False
 
+    def _bc_target_layer(self):
+        """The sky layer a brightness/contrast drag should change: the image
+        layer selected in the Sky Layers window while that window is open.
+        None means the cube (window closed, or the Cube row selected)."""
+        dlg = getattr(self, '_sky_dlg', None)
+        try:
+            if dlg is None or not dlg.isVisible():
+                return None
+        except RuntimeError:
+            return None
+        layer = self.sky.get(getattr(self, '_sky_selected', None))
+        if layer is None or layer.kind != 'image':
+            return None
+        return layer if layer.id in getattr(self, '_sky_artist_by_id', {}) else None
+
     def _cube_bc_press(self, event):
-        """Start brightness/contrast drag on left-click (button 1) in the cube axes."""
+        """Start brightness/contrast drag on left-click (button 1) in the cube axes.
+        Acts on the selected sky layer while the Sky Layers window is open."""
         if event.button != 1 or event.inaxes != self.ax:
             return
-        bkg = getattr(self, '_bkg_artist', None)
-        # Get clim from the cube image only (skip the background artist)
-        imgs = [c for c in self.ax.get_children()
-                if hasattr(c, 'get_clim') and callable(c.get_clim) and c is not bkg]
-        if not imgs:
-            return
-        self._bc_vmin0, self._bc_vmax0 = imgs[0].get_clim()
+        self._bc_layer = self._bc_target_layer()
+        if self._bc_layer is not None:
+            self._bc_b0, self._bc_c0 = self._bc_layer.brightness, self._bc_layer.contrast
+        else:
+            cube = getattr(self, '_cube_artist', None)
+            if cube is None or cube.axes is not self.ax:
+                return
+            self._bc_vmin0, self._bc_vmax0 = cube.get_clim()
         self._bc_drag_start  = (event.x, event.y)  # pixels, not data coords
         self._bc_drag_active = True
 
@@ -2809,6 +3095,16 @@ class ViewerWindow(QMainWindow):
         dx = event.x - self._bc_drag_start[0]   # pixels rightward
         dy = event.y - self._bc_drag_start[1]   # pixels upward
 
+        layer = getattr(self, '_bc_layer', None)
+        if layer is not None:
+            # Same feel as the cube: right = brighter, up = less contrast; the
+            # ranges are those of the window's sliders.
+            layer.brightness = float(np.clip(self._bc_b0 + dx / 300.0, -1.0, 1.0))
+            layer.contrast = float(np.clip(self._bc_c0 / 10 ** (dy / 300.0), 0.1, 3.0))
+            self._sky_apply_bc(layer)
+            self._sky_bind_props()          # keep the window's sliders in step
+            return
+
         span = self._bc_vmax0 - self._bc_vmin0
         if span == 0:
             span = 1.0
@@ -2821,39 +3117,41 @@ class ViewerWindow(QMainWindow):
         mid = (self._bc_vmin0 + self._bc_vmax0) / 2 + brightness_shift
         half = (span / 2) * contrast_scale
 
-        bkg = getattr(self, '_bkg_artist', None)
-        # Only adjust clim on the cube image — leave the background untouched
-        imgs = [c for c in self.ax.get_children()
-                if hasattr(c, 'set_clim') and callable(c.set_clim) and c is not bkg]
-        for img in imgs:
-            img.set_clim(mid - half, mid + half)
+        # The cube image only — sky layers keep their own display settings.
+        cube = getattr(self, '_cube_artist', None)
+        if cube is not None:
+            cube.set_clim(mid - half, mid + half)
         self.canvas.draw_idle()
 
     def _cube_bc_release(self, event):
         """End brightness/contrast drag."""
         if event.button == 1:
             self._bc_drag_active = False
+            self._bc_layer = None
 
     def _cube_field_extent(self):
         """Return (x0, x1, y0, y1) of the full displayed field.
 
-        Uses the background image's (larger) extent when one is loaded so the
-        user can pan and zoom out into the surrounding field; otherwise falls
-        back to the cube image's extent.
+        The union of the cube image and every drawn sky layer (layers usually
+        cover ~3x the cube), so the user can pan and zoom out into the
+        surrounding field. Extents are as drawn, i.e. after rotate/flip.
         """
         if not hasattr(self, 'ax') or self.ax is None:
             return None
-        bkg = getattr(self, '_bkg_artist', None)
-        if bkg is not None:
-            try:
-                return bkg.get_extent()
-            except Exception:
-                pass
-        imgs = [c for c in self.ax.get_children()
-                if hasattr(c, 'get_extent') and callable(c.get_extent)]
+        imgs = [a for a in [getattr(self, '_cube_artist', None)] + list(self._sky_artists)
+                if a is not None and a.axes is self.ax and hasattr(a, 'get_extent')]
         if not imgs:
             return None
-        return imgs[0].get_extent()
+        exts = []
+        for l in self.sky.layers:          # sources found around the cube are reachable too
+            if l.kind == 'catalog' and len(l):
+                x, y = self._sky_catalog_xy(l)
+                exts.append((x.min() - 1, x.max() + 1, y.min() - 1, y.max() + 1))
+        for a in imgs:
+            x0, x1, y0, y1 = a.get_extent()
+            exts.append((min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)))
+        return (min(e[0] for e in exts), max(e[1] for e in exts),
+                min(e[2] for e in exts), max(e[3] for e in exts))
 
     def _cube_clamp_limits(self, xlim, ylim):
         """Clamp xlim/ylim so the view never pans outside the image bounds."""
@@ -3164,12 +3462,10 @@ class ViewerWindow(QMainWindow):
         if getattr(self, 'snr_contour_toggle', None) is not None:
             b = self.snr_contour_toggle
             b.blockSignals(True); b.setChecked(self._show_snr_contour); b.blockSignals(False)
-        act = getattr(self, '_act_snr_contour', None)
-        if act is not None:
-            act.blockSignals(True); act.setChecked(self._show_snr_contour); act.blockSignals(False)
-        hbtn = getattr(self, 'snr_hud_btn', None)
-        if hbtn is not None:
-            hbtn.blockSignals(True); hbtn.setChecked(self._show_snr_contour); hbtn.blockSignals(False)
+        for act in (getattr(self, '_act_snr_contour', None),
+                    getattr(self, '_act_snr_contour_view', None)):
+            if act is not None:
+                act.blockSignals(True); act.setChecked(self._show_snr_contour); act.blockSignals(False)
         self.draw_snr_contour()
 
     def _cube_transform_coords(self, xd, yd):
@@ -3300,13 +3596,1155 @@ class ViewerWindow(QMainWindow):
             print(f"RA/Dec label error: {e}")
             self._cube_apply_xy_labels()
 
-    # ── Background HST image overlay ──────────────────────────────────────────
+    # ── Sky Layers (HyperCube_Sky; spec: HyperCube_Sky_SPEC.md) ──────────────
+    # Any number of imaging layers under/over the cube, each with its own
+    # visibility, opacity and display settings, plus one shared registration
+    # nudge. The cube is a row in the same stack. Layer data live in
+    # self.sky (HyperCube_Sky.LayerStack, Qt-free); this section draws them and
+    # provides the floating Sky Layers window.
 
-    def _show_bkg_image_dialog(self):
-        """Open modeless floating tool window to fetch an HST/Chandra background image and adjust alignment & opacity."""
-        existing = getattr(self, '_bkg_dlg', None)
+    _SKY_COMBO_QSS = (
+        "QComboBox { color: #eff0f1; background-color: #3c3f41; border: 1px solid #555; padding: 0 4px; }"
+        "QComboBox:disabled { color: #6b7280; background-color: #2a2c2e; border: 1px solid #3a3d40; }"
+        "QComboBox::drop-down { border: none; }"
+        "QComboBox QAbstractItemView { color: #eff0f1; background-color: #3c3f41;"
+        "  selection-background-color: #d7801a; selection-color: #000; border: 1px solid #555; }"
+    )
+    _SKY_BTN_QSS = (
+        "QPushButton { background-color:#3c3f41; color:#eff0f1; border:1px solid #666;"
+        "  border-radius:3px; padding:2px 8px; }"
+        "QPushButton:hover { background-color:#d7801a; color:#000; }"
+    )
+
+    def _sky_view(self):
+        """(k, flip_h, flip_v, (ny, nx) of the original cube): the transform the
+        cube image is drawn with, applied to every layer too."""
+        shape = getattr(self, '_cube_orig_shape', None)
+        if shape is None and FITS_DATA is not None:
+            shape = tuple(FITS_DATA.shape[-2:])
+        return (getattr(self, '_cube_rotation', 0) % 4,
+                bool(getattr(self, '_cube_flip_h', False)),
+                bool(getattr(self, '_cube_flip_v', False)),
+                tuple(shape) if shape is not None else (1, 1))
+
+    def _sky_display(self, layer):
+        """A layer's normalised array BEFORE brightness/contrast, cached until its
+        stretch or scale changes (normalising a megapixel image costs ~0.1 s).
+        Brightness/contrast are applied on top by `_sky_bc_pixels` / set_clim,
+        so dragging them never re-normalises."""
+        cache = self.__dict__.setdefault('_sky_display_cache', {})
+        key = (layer.stretch, layer.scale, id(layer.data))
+        hit = cache.get(layer.id)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        base = hcsky.normalize(layer.data, layer.stretch, layer.scale).astype(np.float32)
+        cache[layer.id] = (key, base)
+        return base
+
+    def _sky_layer_pixels(self, layer):
+        """(array to imshow, clim) for a layer in the current view: single-band
+        layers carry brightness/contrast in the clim; colour layers in pixels."""
+        base = self._sky_display(layer)
+        x0, x1, y0, y1 = layer.extent
+        dx, dy = self.sky.dx + layer.dx, self.sky.dy + layer.dy
+        if layer.is_rgb:
+            arr = hcsky.apply_bc(base, layer.brightness, layer.contrast)
+            clim = (0.0, 1.0)
+        else:
+            arr, clim = base, hcsky.bc_clim(layer.brightness, layer.contrast)
+        arr, ext = hcsky.view_image(arr, (x0 + dx, x1 + dx, y0 + dy, y1 + dy), self._sky_view())
+        return arr, ext, clim
+
+    def _sky_apply_bc(self, layer):
+        """Update one drawn layer after a brightness/contrast change — no re-render."""
+        art = getattr(self, '_sky_artist_by_id', {}).get(layer.id)
+        if art is None:
+            self._render_sky_layers()
+            return
+        if layer.is_rgb:
+            arr, _ext, _clim = self._sky_layer_pixels(layer)
+            art.set_data(arr)
+        else:
+            art.set_clim(*hcsky.bc_clim(layer.brightness, layer.contrast))
+        self.canvas.draw_idle()
+
+    def _render_sky_layers(self, redraw=True):
+        """Draw the whole stack on self.ax: one image per visible sky layer at
+        its stack position, and the cube's own alpha/visibility/stack position.
+        Keeps the current zoom."""
+        ax = getattr(self, 'ax', None)
+        if ax is None:
+            return
+        for a in self._sky_artists:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._sky_artists = []
+        self._sky_artist_by_id = {}
+        cube_art = getattr(self, '_cube_artist', None)
+        if cube_art is not None and cube_art.axes is not ax:
+            cube_art = None
+        prev_xlim, prev_ylim = ax.get_xlim(), ax.get_ylim()
+        for i, layer in enumerate(self.sky.layers):
+            z = self.sky.zorder(i)
+            if layer.kind == 'cube':
+                if cube_art is not None:
+                    cube_art.set_zorder(z)
+                    cube_art.set_alpha(float(layer.opacity))
+                    cube_art.set_visible(bool(layer.visible))
+                continue
+            if layer.kind == 'catalog':
+                self._sky_draw_catalog(ax, layer, z)
+                continue
+            arr, ext, (vmin, vmax) = self._sky_layer_pixels(layer)
+            art = ax.imshow(arr, origin='lower', extent=ext, zorder=z,
+                            alpha=float(layer.opacity),
+                            cmap=None if layer.is_rgb else layer.cmap, vmin=vmin, vmax=vmax)
+            art.set_visible(bool(layer.visible))
+            self._sky_artists.append(art)
+            self._sky_artist_by_id[layer.id] = art
+        if cube_art is not None:      # imshow re-autoscales; the view must not move
+            ax.set_xlim(prev_xlim)
+            ax.set_ylim(prev_ylim)
+        self._sky_draw_ring()
+        if redraw:
+            self.canvas.draw_idle()
+
+    def _sky_set_opacity(self, layer_id, value):
+        """Opacity (0–100) of one layer: changes the drawn artist only."""
+        layer = self.sky.get(layer_id)
+        if layer is None:
+            return
+        layer.opacity = value / 100.0
+        art = (getattr(self, '_cube_artist', None) if layer.kind == 'cube'
+               else getattr(self, '_sky_artist_by_id', {}).get(layer_id))
+        if art is not None:
+            art.set_alpha(layer.opacity)
+            if layer.kind == 'catalog' and layer.labels:
+                self._render_sky_layers(redraw=False)
+            self.canvas.draw_idle()
+        if layer.kind == 'cube' and self.cube_opacity_slider.value() != value:
+            self.cube_opacity_slider.blockSignals(True)
+            self.cube_opacity_slider.setValue(value)
+            self.cube_opacity_slider.blockSignals(False)
+
+    def _sky_set_visible(self, layer_id, on):
+        layer = self.sky.get(layer_id)
+        if layer is None:
+            return
+        layer.visible = bool(on)
+        if layer.kind == 'catalog':          # its labels and ring follow
+            self._render_sky_layers()
+            return
+        art = (getattr(self, '_cube_artist', None) if layer.kind == 'cube'
+               else getattr(self, '_sky_artist_by_id', {}).get(layer_id))
+        if art is not None:
+            art.set_visible(layer.visible)
+            self.canvas.draw_idle()
+
+    def _cube_opacity_changed(self, value):
+        """Toolbar α slider: the cube row's opacity."""
+        self._sky_set_opacity('cube', int(value))
+        self._sky_refresh_rows()
+
+    def _clear_bkg_image(self):
+        """Remove every sky layer and give the cube back full opacity."""
+        self.sky.clear_sky()
+        self.sky.cube.opacity = 1.0
+        self.sky.cube.visible = True
+        self._sky_selected = 'cube'
+        self.__dict__.pop('_sky_display_cache', None)
+        self._render_sky_layers()
+        if hasattr(self, '_cube_opacity_lbl'):
+            self._cube_opacity_lbl.setVisible(False)
+        self.cube_opacity_slider.setVisible(False)
+        self.cube_opacity_slider.blockSignals(True)
+        self.cube_opacity_slider.setValue(100)
+        self.cube_opacity_slider.blockSignals(False)
+        self._sky_refresh_rows()
+
+    # ── background work (network) ───────────────────────────────────────────
+    def _sky_run(self, fn, on_done, on_fail=None):
+        """Run `fn()` (Qt-free) on a worker thread; `on_done(result)` or
+        `on_fail(message)` runs back on the GUI thread. The task is referenced
+        until it finishes so Python does not collect it mid-run."""
+        tasks = self.__dict__.setdefault('_sky_tasks', set())
+        task = _BackgroundTask(fn, self)
+        tasks.add(task)
+
+        def _safe(cb, arg):
+            try:
+                cb(arg)
+            except RuntimeError:
+                pass        # a widget it touched was closed meanwhile
+        task.done.connect(lambda r: _safe(on_done, r))
+        if on_fail is not None:
+            task.failed.connect(lambda m: _safe(on_fail, m))
+        task.finished.connect(lambda t=task: (tasks.discard(t), t.deleteLater(),
+                                              self._sky_status_busy()))
+        task.start()
+        self._sky_status_busy()
+        return task
+
+    def _sky_status(self, text):
+        lbl = getattr(self, '_sky_status_lbl', None)
+        if lbl is not None:
+            try:
+                lbl.setText(text)
+            except RuntimeError:
+                self._sky_status_lbl = None
+
+    def _sky_status_busy(self):
+        """The '… n fetches running' line in the Sky Layers window."""
+        lbl = getattr(self, '_sky_busy_lbl', None)
+        if lbl is None:
+            return
+        n = sum(1 for t in self.__dict__.get('_sky_tasks', ()) if t.isRunning())
+        try:
+            lbl.setText(f'⏳ {n} request{"s" if n != 1 else ""} running…' if n else '')
+        except RuntimeError:
+            self._sky_busy_lbl = None
+
+    def _sky_add_async(self, label, make, on_done=None, on_fail=None):
+        """Build a layer off the GUI thread with `make(header, nx, ny)` (Qt-free)
+        and add it on top of the stack (lower it with ▼, or fade it, to see the
+        cube). Dropped if another cube is opened meanwhile. `on_done(layer)` /
+        `on_fail(message)` let a browser report progress."""
+        def fail(msg):
+            self._sky_status(f'{label}: {msg}')
+            if on_fail is not None:
+                on_fail(msg)
+        if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
+            fail('load a cube first')
+            return None
+        ny, nx = int(FITS_DATA.shape[-2]), int(FITS_DATA.shape[-1])
+        header = FITS_HEADER.copy()
+        cube_token = getattr(self, 'fits_path', None), id(FITS_DATA)
+        self._sky_status(f'Fetching {label}…')
+
+        def done(layer):
+            if (getattr(self, 'fits_path', None), id(FITS_DATA)) != cube_token:
+                if on_fail is not None:
+                    on_fail('a different cube was opened meanwhile')
+                return
+            if layer.kind == 'catalog':        # adding it again replaces it
+                for old in [l for l in self.sky.layers if l.kind == 'catalog'
+                            and l.source.get('id') == layer.source.get('id')]:
+                    self.sky.remove(old.id)
+            self.sky.add(layer, where='top')   # newest on top, as in Aladin
+            self._sky_selected = layer.id
+            self._render_sky_layers()
+            self._sky_refresh_rows()
+            if layer.kind == 'catalog':
+                self._sky_status(f'✓  {label}: {len(layer)} sources (from {layer.source.get("via")})'
+                                 + (' — list cut short by the service' if layer.source.get('truncated') else ''))
+            else:
+                k = layer.source.get('oversample', 1.0)
+                ny_l, nx_l = layer.data.shape[:2]
+                self._sky_status(f'✓  {label}: {nx_l}×{ny_l} px'
+                                 + (f', {k:g}× the cube resolution' if k > 1 else ', cube resolution')
+                                 + (', colour' if layer.is_rgb else ''))
+            if on_done is not None:
+                on_done(layer)
+        return self._sky_run(lambda: make(header, nx, ny), done, fail)
+
+    def _add_hips_layer(self, hips_id, label, fmt=None, pixscale_arcsec=None, resolution=None,
+                        on_done=None, on_fail=None):
+        """Add an all-sky survey around the cube. resolution: 'native' (the
+        survey's own pixels, up to 8x the cube's, ≤3000 px a side) or 'cube' (the
+        cube's grid); default = the window's Resolution setting."""
+        resolution = resolution or getattr(self, '_sky_resolution', 'native')
+        return self._sky_add_async(
+            label, lambda h, nx, ny: hcsky.make_survey_layer(
+                h, nx, ny, hips_id, label, fmt=fmt, pixscale_arcsec=pixscale_arcsec,
+                resolution=resolution), on_done, on_fail)
+
+    def _add_local_fits(self):
+        """Add a FITS image from disk (a cube is shown as white light)."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Add a FITS image as a sky layer', '',
+            'FITS images (*.fits *.fit *.fts *.fits.gz *.fits.fz);;All files (*)')
+        if path:
+            res = getattr(self, '_sky_resolution', 'native')
+            self._sky_add_async(os.path.basename(path),
+                                lambda h, nx, ny: hcarch.local_fits_layer(path, h, nx, ny, res))
+
+    def _show_archive_browser(self):
+        """Observations of this field in MAST, ESO, IRSA, Chandra and HEASARC: one
+        sortable list; double-click or Add fetches an image as a layer."""
+        if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
+            self._sky_status('Load a cube first.')
+            return
+        existing = getattr(self, '_archive_dlg', None)
         if existing is not None and existing.isVisible():
             existing.raise_()
+            return
+        dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.CustomizeWindowHint |
+                           Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        dlg.setModal(False)
+        dlg.setWindowTitle('Archive images of this field')
+        dlg.resize(ui_px(900), ui_px(580))
+        lay = QVBoxLayout(dlg)
+
+        # One toggle per archive: shows its search state, and hides / shows its rows.
+        top = QHBoxLayout()
+        boxes = {}
+        for name in hcarch.ARCHIVES:
+            cb = QCheckBox(f'{name} ⏳')
+            cb.setChecked(True)
+            cb.toggled.connect(lambda _on: apply_filter())
+            boxes[name] = cb
+            top.addWidget(cb)
+        top.addStretch()
+        again = QPushButton('Search again')
+        again.setStyleSheet(self._SKY_BTN_QSS)
+        top.addWidget(again)
+        lay.addLayout(top)
+        filt = QLineEdit()
+        filt.setPlaceholderText('Filter: instrument, band, collection  (e.g. F814W, JWST, IRAC, MUSE)')
+        lay.addWidget(filt)
+
+        tree = QtWidgets.QTreeWidget()
+        tree.setHeaderLabels(['Image', 'Archive', 'Band', 'Wavelength', 'Pixel', 'Exposure', 'Date', 'Download'])
+        tree.setRootIsDecorated(False)
+        tree.setUniformRowHeights(True)
+        tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        hdr = tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        tree.setSortingEnabled(True)
+        tree.sortByColumn(3, Qt.AscendingOrder)
+        lay.addWidget(tree, 1)
+
+        prow = QHBoxLayout()
+        prog = QtWidgets.QProgressBar()
+        prog.setFixedHeight(ui_px(16))
+        prog.hide()
+        plbl = QLabel('Searching the archives (MAST and ESO take ~20 s)…')
+        plbl.setWordWrap(True)
+        prow.addWidget(prog, 1)
+        prow.addWidget(plbl, 2)
+        lay.addLayout(prow)
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        add_btn = QPushButton('Add selected as layer')
+        add_btn.setStyleSheet(self._SKY_BTN_QSS)
+        add_btn.setEnabled(False)
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(dlg.close)
+        bottom.addWidget(add_btn)
+        bottom.addWidget(close_btn)
+        lay.addLayout(bottom)
+
+        items = []                     # [(tree item, ArchiveImage)]
+        MARK = {'fetching': ('⏳ ', '#fbbf24'), 'added': ('✓ ', '#4ade80'), 'failed': ('✗ ', '#f87171')}
+
+        def mark(it, img, st):
+            sym, colour = MARK[st]
+            it.setText(0, sym + img.name)
+            for c in range(tree.columnCount()):
+                it.setForeground(c, QtGui.QBrush(QtGui.QColor(colour)))
+
+        def add_rows(images):
+            tree.setSortingEnabled(False)
+            have = {l.source.get('id') for l in self.sky.sky_layers() if l.kind == 'image'}
+            for img in images:
+                num = lambda v: float(v) if np.isfinite(v) else float('inf')
+                size = ('partial' if img.how == 'range' else 'cutout' if img.how in ('hla', 'ps1')
+                        else f'{img.size_mb:.1f} MB' if np.isfinite(img.size_mb) else '?')
+                cols = [(img.name, img.name.lower()), (img.archive, img.archive), (img.band, img.band.lower()),
+                        (hcsky.em_label(img.em_min, img.em_max), num(img.em_min)),
+                        (f'{img.pixscale_arcsec:.3g}″' if np.isfinite(img.pixscale_arcsec) else '',
+                         num(img.pixscale_arcsec)),
+                        (f'{img.exptime:.0f} s' if np.isfinite(img.exptime) else '', num(img.exptime)),
+                        (img.date, num(img.mjd)), (size, num(img.size_mb))]
+                it = _SortItem([t for t, _k in cols])
+                for c, (_t, key) in enumerate(cols):
+                    it.setData(c, Qt.UserRole, key)
+                it.setToolTip(0, '\n'.join(p for p in (img.title, img.obs_id) if p))
+                tree.addTopLevelItem(it)
+                items.append((it, img))
+                if img.url in have:
+                    mark(it, img, 'added')
+            tree.setSortingEnabled(True)
+            apply_filter()
+
+        def apply_filter(_t=None):
+            toks = filt.text().lower().split()
+            for it, img in items:
+                hay = f'{img.name} {img.archive} {img.title} {img.obs_id}'.lower()
+                it.setHidden(not (boxes[img.archive].isChecked() and all(t in hay for t in toks)))
+        filt.textChanged.connect(apply_filter)
+
+        searching = set()
+
+        def finished(name, n=None, err=''):
+            searching.discard(name)
+            boxes[name].setText(f'{name} ({n})' if n is not None else f'{name} ✗')
+            boxes[name].setToolTip(err or f'{n} images cover this field')
+            if not searching:
+                again.setEnabled(True)
+                bad = [k for k, b in boxes.items() if b.text().endswith('✗')]
+                plbl.setText(f'{len(items)} images cover this field. Double-click to add; click a column '
+                             f'header to sort.'
+                             + (f'  No answer from {", ".join(bad)} — try "Search again".' if bad else ''))
+
+        def search(names):
+            again.setEnabled(False)
+            for name in names:
+                searching.add(name)
+                boxes[name].setText(f'{name} ⏳')
+                self._sky_run(lambda f=hcarch.ARCHIVES[name]: f(*cone),
+                              lambda r, n=name: (add_rows(r), finished(n, len(r))),
+                              lambda m, n=name: finished(n, None, m))
+
+        def search_again():
+            failed = [k for k, b in boxes.items() if b.text().endswith('✗')]
+            names = failed or list(boxes)      # only what failed; otherwise everything
+            for it, img in [p for p in items if p[1].archive in names]:
+                tree.takeTopLevelItem(tree.indexOfTopLevelItem(it))
+                items.remove((it, img))
+            search(names)
+        again.clicked.connect(search_again)
+
+        batch = {'n': 0, 'ok': 0, 'bad': 0}
+        bytes_now = {}                 # written by worker threads, read by the timer
+
+        def one_done(it, img, ok, msg=''):
+            batch['ok' if ok else 'bad'] += 1
+            bytes_now.pop(img.url, None)
+            mark(it, img, 'added' if ok else 'failed')
+            if not ok:
+                it.setToolTip(0, msg)
+            n = batch['ok'] + batch['bad']
+            prog.setValue(n)
+            if n == batch['n']:
+                timer.stop()
+                plbl.setText(f'{"✓ " if batch["ok"] else ""}Finished — added {batch["ok"]} of {batch["n"]}'
+                             + (f'. Last problem: {msg}' if batch['bad'] and msg else
+                                f', {batch["bad"]} failed (hover it for why)' if batch['bad'] else '') + '.')
+
+        def tick():
+            got = sum(v[0] for v in list(bytes_now.values()))
+            left = batch['n'] - batch['ok'] - batch['bad']
+            plbl.setText(f'Fetching {left} image{"s" if left != 1 else ""}…'
+                         + (f'  {got / 1e6:.0f} MB downloaded' if got else ''))
+        timer = QTimer(dlg)
+        timer.timeout.connect(tick)
+
+        def add(pairs):
+            big = [img for _it, img in pairs if img.how in ('direct', 'datalink')
+                   and np.isfinite(img.size_mb) and img.size_mb > hcarch.BIG_DOWNLOAD_MB]
+            if big and QMessageBox.question(
+                    dlg, 'Large download',
+                    f'{len(big)} of these must be downloaded whole '
+                    f'({sum(i.size_mb for i in big):.0f} MB). Continue?') != QMessageBox.Yes:
+                pairs = [p for p in pairs if p[1] not in big]
+            if not pairs:
+                return
+            if batch['ok'] + batch['bad'] >= batch['n']:
+                batch.update(n=0, ok=0, bad=0)
+            batch['n'] += len(pairs)
+            prog.setRange(0, batch['n'])
+            prog.setValue(batch['ok'] + batch['bad'])
+            prog.setFormat('%v / %m')
+            prog.show()
+            res = getattr(self, '_sky_resolution', 'native')
+            for it, img in pairs:
+                mark(it, img, 'fetching')
+                self._sky_add_async(
+                    img.name,
+                    lambda h, nx, ny, img=img: hcarch.archive_layer(
+                        img, h, nx, ny, res,
+                        progress=lambda got, tot, u=img.url: bytes_now.__setitem__(u, (got, tot))),
+                    lambda _l, it=it, img=img: one_done(it, img, True),
+                    lambda m, it=it, img=img: one_done(it, img, False, m))
+            tick()
+            timer.start(400)
+
+        def selected():
+            sel = {id(i) for i in tree.selectedItems()}
+            return [(it, img) for it, img in items if id(it) in sel]
+
+        def selection_changed():
+            n = len(selected())
+            add_btn.setEnabled(n > 0)
+            add_btn.setText(f'Add {n} selected as layers' if n > 1 else 'Add selected as layer')
+        tree.itemSelectionChanged.connect(selection_changed)
+        add_btn.clicked.connect(lambda: add(selected()))
+        tree.itemDoubleClicked.connect(lambda it, _c: add([p for p in items if p[0] is it]))
+
+        try:
+            cone = self._sky_cube_cone()
+        except Exception as e:
+            plbl.setText(f'Cannot read the cube WCS: {e}')
+            cone = None
+        self._archive_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        if cone is not None:
+            search(list(boxes))
+
+    def _sky_cube_cone(self):
+        """(ra, dec, radius_deg) of the circle around the cube's field."""
+        ny, nx = int(FITS_DATA.shape[-2]), int(FITS_DATA.shape[-1])
+        w = hcsky.cube_celestial_wcs(FITS_HEADER, nx, ny)
+        c = w.pixel_to_world((nx - 1) / 2.0, (ny - 1) / 2.0)
+        corners = w.pixel_to_world([-0.5, nx - 0.5, -0.5, nx - 0.5], [-0.5, -0.5, ny - 0.5, ny - 0.5])
+        r = float(np.max(c.separation(corners).deg))
+        return float(c.icrs.ra.deg), float(c.icrs.dec.deg), max(r, 1.0 / 3600)
+
+    # ── catalogs (markers, hover, table) ─────────────────────────────────────
+    _SKY_MARKERS = {'Circle': 'o', 'Square': 's', 'Diamond': 'D', 'Star': '*', 'Triangle up': '^',
+                    'Triangle down': 'v', 'Pentagon': 'p', 'Hexagon': 'h', 'Plus': 'P', 'Cross': 'X'}
+
+    def _sky_catalog_xy(self, layer):
+        """Marker positions as drawn: registration shifts, then rotate / flip."""
+        return hcsky.view_points(layer.x + self.sky.dx + layer.dx,
+                                 layer.y + self.sky.dy + layer.dy, self._sky_view())
+
+    def _sky_draw_catalog(self, ax, layer, z):
+        x, y = self._sky_catalog_xy(layer)
+        art = ax.scatter(x, y, s=layer.size ** 2, marker=layer.marker, facecolors='none',
+                         edgecolors=layer.color, linewidths=1.3, alpha=float(layer.opacity), zorder=z)
+        art.set_visible(bool(layer.visible))
+        art.set_in_layout(False)
+        self._sky_artists.append(art)
+        self._sky_artist_by_id[layer.id] = art
+        if layer.labels and layer.visible:
+            for i in range(min(len(layer), 200)):
+                t = ax.annotate(layer.label(i), (x[i], y[i]), xytext=(layer.size * 0.6, layer.size * 0.4),
+                                textcoords='offset points', color=layer.color, fontsize=ui_fs(7),
+                                alpha=float(layer.opacity), zorder=z, clip_on=True, annotation_clip=True)
+                t.set_in_layout(False)
+                self._sky_artists.append(t)
+
+    def _sky_catalog_hits(self, event):
+        """[(layer, row)] under the cursor, topmost catalog first, nearest source first."""
+        ax = getattr(self, 'ax', None)
+        if ax is None or event.inaxes is not ax or event.x is None:
+            return []
+        hits = []
+        for layer in reversed(self.sky.layers):
+            if layer.kind != 'catalog' or not layer.visible or not len(layer):
+                continue
+            p = ax.transData.transform(np.column_stack(self._sky_catalog_xy(layer)))
+            d = np.hypot(p[:, 0] - event.x, p[:, 1] - event.y)
+            tol = max(5.0, layer.size * self.canvas.figure.dpi / 72.0 * 0.6)
+            hits += [(layer, int(i)) for i in np.argsort(d) if d[i] <= tol]
+        return hits
+
+    def _sky_catalog_hover(self, event):
+        """Tooltip for the catalog sources under the cursor."""
+        if getattr(self, '_bc_drag_active', False):
+            return
+        hits = self._sky_catalog_hits(event)
+        key = tuple((l.id, i) for l, i in hits)
+        if key == getattr(self, '_sky_hover_key', ()):
+            return
+        self._sky_hover_key = key
+        if not hits:
+            QtWidgets.QToolTip.hideText()
+            return
+        text = '\n\n'.join(f'{l.name} — {l.summary(i)}' for l, i in hits[:5])
+        if len(hits) > 5:
+            text += f'\n\n+{len(hits) - 5} more here'
+        QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), text, self.canvas)
+
+    def _sky_catalog_press(self, event):
+        self._sky_press_xy = (event.x, event.y) if event.button == 1 else None
+
+    def _sky_catalog_click(self, event):
+        """A click (not a drag) on a marker opens its row in the catalog table."""
+        p0, self._sky_press_xy = getattr(self, '_sky_press_xy', None), None
+        if event.button != 1 or p0 is None or np.hypot(event.x - p0[0], event.y - p0[1]) > 4:
+            return
+        hits = self._sky_catalog_hits(event)
+        if hits:
+            self._show_catalog_table(*hits[0])
+
+    def _sky_set_ring(self, layer=None, row=None):
+        """Ring the source selected in the table (blitted, like the spaxel box)."""
+        self._sky_ring_at = None if layer is None else (layer.id, row)
+        self._sky_draw_ring()
+        self._cube_blit_overlays()
+
+    def _sky_draw_ring(self):
+        old, self._sky_ring = getattr(self, '_sky_ring', None), None
+        if old is not None:
+            try:
+                old.remove()
+            except Exception:
+                pass
+        layer = self.sky.get((getattr(self, '_sky_ring_at', None) or (None,))[0])
+        if layer is None or layer.kind != 'catalog' or not layer.visible or getattr(self, 'ax', None) is None:
+            return
+        x, y = self._sky_catalog_xy(layer)
+        row = self._sky_ring_at[1]
+        ring = Line2D([x[row]], [y[row]], marker='o', markersize=layer.size + 9, ls='none',
+                                       markerfacecolor='none', markeredgecolor='white',
+                                       markeredgewidth=2.2, zorder=5)
+        ring.set_animated(True)
+        ring.set_in_layout(False)
+        self.ax.add_artist(ring)
+        self._sky_ring = ring
+
+    def _show_catalog_table(self, layer=None, row=None):
+        """Every source of one catalog; the selected row is ringed on the cube and
+        shown in full on the right."""
+        cats = [l for l in self.sky.layers if l.kind == 'catalog']
+        if not cats:
+            return
+        ui = getattr(self, '_cat_table', None)
+        if ui is None:
+            dlg = QDialog(self)
+            dlg.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.CustomizeWindowHint |
+                               Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+            dlg.setModal(False)
+            dlg.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            dlg.setWindowTitle('Catalog sources')
+            dlg.resize(ui_px(860), ui_px(440))
+            lay = QVBoxLayout(dlg)
+            top = QHBoxLayout()
+            combo = QComboBox()
+            combo.setStyleSheet(self._SKY_COMBO_QSS)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            top.addWidget(QLabel('Catalog:'))
+            top.addWidget(combo, 1)
+            csv_btn = QPushButton('Export CSV…')
+            csv_btn.setStyleSheet(self._SKY_BTN_QSS)
+            csv_btn.setToolTip('Every source and every column of this catalog')
+            top.addWidget(csv_btn)
+            lay.addLayout(top)
+            split = QSplitter(Qt.Horizontal)
+            split.setChildrenCollapsible(False)
+            tree, detail = QtWidgets.QTreeWidget(), QtWidgets.QTreeWidget()
+            tree.setRootIsDecorated(False)
+            tree.setUniformRowHeights(True)
+            detail.setRootIsDecorated(False)
+            detail.setHeaderLabels(['Column', 'Value'])
+            split.addWidget(tree)
+            split.addWidget(detail)
+            split.setSizes([ui_px(540), ui_px(300)])
+            lay.addWidget(split, 1)
+            ui = self._cat_table = dict(dlg=dlg, combo=combo, tree=tree, detail=detail, layer=None)
+
+            def select_row():
+                detail.clear()
+                lyr, it = self.sky.get(ui['layer']), tree.currentItem()
+                if lyr is None or it is None:
+                    return
+                i = it.data(0, Qt.UserRole + 1)
+                for c in lyr.table.columns:
+                    v = lyr.table[c].iloc[i]
+                    if not hcsky.blank(v):
+                        detail.addTopLevelItem(QtWidgets.QTreeWidgetItem([str(c), str(v)]))
+                detail.resizeColumnToContents(0)
+                self._sky_set_ring(lyr, i)
+            tree.currentItemChanged.connect(lambda *_: select_row())
+            combo.activated.connect(lambda _i: self._fill_catalog_table(combo.currentData()))
+            csv_btn.clicked.connect(lambda: self._export_catalog_csv(self.sky.get(ui['layer'])))
+            dlg.finished.connect(lambda _r: self._sky_set_ring())
+        self._fill_catalog_table((layer or self.sky.get(getattr(self, '_sky_selected', None)) or cats[-1]).id, row)
+        ui['dlg'].show()
+        ui['dlg'].raise_()
+
+    def _fill_catalog_table(self, layer_id, row=None):
+        """(Re)build the table window for one catalog and select `row`."""
+        ui = self._cat_table
+        cats = [l for l in reversed(self.sky.layers) if l.kind == 'catalog']
+        layer = next((l for l in cats if l.id == layer_id), cats[0] if cats else None)
+        combo, tree = ui['combo'], ui['tree']
+        combo.clear()
+        for l in cats:
+            combo.addItem(f'{l.name}  ({len(l)})', l.id)
+        if layer is None:
+            ui['layer'] = None
+            tree.clear()
+            ui['detail'].clear()
+            ui['dlg'].close()
+            return
+        combo.setCurrentIndex(cats.index(layer))
+        if ui['layer'] != layer.id or tree.topLevelItemCount() != len(layer):
+            ui['layer'] = layer.id
+            tree.blockSignals(True)
+            tree.setSortingEnabled(False)
+            tree.clear()
+            ui['detail'].clear()
+            tree.setHeaderLabels(['Source', 'RA', 'Dec'] + [str(c) for c in layer.info])
+            for i in range(len(layer)):
+                vals = [layer.label(i), float(layer.ra[i]), float(layer.dec[i])]
+                vals += [layer.table[c].iloc[i] for c in layer.info]
+                text, keys = [], []
+                for c, v in enumerate(vals):
+                    missing = hcsky.blank(v)
+                    num = not missing and isinstance(v, (int, float, np.number))
+                    text.append('' if missing else f'{v:.6f}' if c in (1, 2) else f'{v:.5g}' if
+                                isinstance(v, (float, np.floating)) else str(v))
+                    numeric_col = c > 2 and pd.api.types.is_numeric_dtype(layer.table[layer.info[c - 3]])
+                    keys.append(float(v) if num else float('inf') if missing and numeric_col
+                                else text[-1].lower())
+                it = _SortItem(text)
+                for c, k in enumerate(keys):
+                    it.setData(c, Qt.UserRole, k)
+                it.setData(0, Qt.UserRole + 1, i)
+                tree.addTopLevelItem(it)
+            tree.setSortingEnabled(True)
+            tree.blockSignals(False)
+            for c in range(tree.columnCount()):
+                tree.resizeColumnToContents(c)
+        if row is not None:
+            it = next(tree.topLevelItem(k) for k in range(tree.topLevelItemCount())
+                      if tree.topLevelItem(k).data(0, Qt.UserRole + 1) == row)
+            tree.setCurrentItem(it)
+            tree.scrollToItem(it)
+
+    def _export_catalog_csv(self, layer):
+        if layer is None:
+            return
+        base = re.sub(r'[^\w.-]+', '_', layer.name).strip('_')
+        path, _ = QFileDialog.getSaveFileName(self, 'Export catalog', base + '.csv', 'CSV (*.csv)')
+        if not path:
+            return
+        out = layer.table.copy()
+        for name, v in (('cube_y', layer.y), ('cube_x', layer.x), ('dec_deg', layer.dec), ('ra_deg', layer.ra)):
+            out.insert(0, name, v, allow_duplicates=True)
+        try:
+            out.to_csv(path, index=False)
+            self._sky_status(f'✓  Saved {len(out)} sources to {os.path.basename(path)}')
+        except OSError as e:
+            QMessageBox.warning(self, 'Export catalog', str(e))
+
+    def _show_catalog_browser(self):
+        """Well-known catalogs first, then every VizieR table covering the field,
+        most used first. Double-click or Add draws the sources on the cube."""
+        if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
+            self._sky_status('Load a cube first.')
+            return
+        existing = getattr(self, '_catalog_dlg', None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            return
+        dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.CustomizeWindowHint |
+                           Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        dlg.setModal(False)
+        dlg.setWindowTitle('Catalogs covering this field')
+        dlg.resize(ui_px(820), ui_px(560))
+        lay = QVBoxLayout(dlg)
+        top = QHBoxLayout()
+        filt = QLineEdit()
+        filt.setPlaceholderText('Filter: name, author, band  (e.g. Gaia, AGN, redshift, X-ray)')
+        wide = QCheckBox('Include the surroundings (3× the field)')
+        wide.setToolTip('Off: only sources inside the cube\'s own field.\n'
+                        'On: also around it, as far as the image layers reach — useful for finding '
+                        'stars to check alignment.')
+        top.addWidget(filt, 1)
+        top.addWidget(wide)
+        lay.addLayout(top)
+        tree = QtWidgets.QTreeWidget()
+        tree.setHeaderLabels(['Catalog', 'Band', 'Sources on the sky', 'Popularity', 'In this field'])
+        tree.setRootIsDecorated(False)
+        tree.setUniformRowHeights(True)
+        tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        hdr = tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        tree.setSortingEnabled(True)
+        tree.sortByColumn(3, Qt.DescendingOrder)
+        lay.addWidget(tree, 1)
+        info = QLabel('Loading the full list of tables…')
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        add_btn = QPushButton('Add selected')
+        add_btn.setStyleSheet(self._SKY_BTN_QSS)
+        add_btn.setEnabled(False)
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(dlg.close)
+        bottom.addWidget(add_btn)
+        bottom.addWidget(close_btn)
+        lay.addLayout(bottom)
+        items = []                                  # [(tree item, Catalog)]
+
+        def add_rows(cats, preset):
+            have = {l.source.get('id'): len(l) for l in self.sky.layers if l.kind == 'catalog'}
+            tree.setSortingEnabled(False)
+            for n, c in enumerate(cats):
+                cols = [(c.title, c.title.lower()), (c.band, c.band.lower()),
+                        (f'{c.rows:,.0f}' if np.isfinite(c.rows) else '', c.rows if np.isfinite(c.rows) else float('inf')),
+                        ('★ common' if preset else f'{c.popularity:.0f}', 1e6 - n if preset else float(c.popularity)),
+                        ('', -2.0)]
+                it = _SortItem([t for t, _k in cols])
+                for k, (_t, key) in enumerate(cols):
+                    it.setData(k, Qt.UserRole, key)
+                it.setToolTip(0, f'{c.title}\n{c.id}\n{c.description}')
+                tree.addTopLevelItem(it)
+                items.append((it, c))
+                if c.id in have:
+                    mark(it, f'✓ {have[c.id]}', '#4ade80', have[c.id])
+            tree.setSortingEnabled(True)
+            apply_filter()
+
+        def mark(it, text, colour, key=-1.0, tip=''):
+            it.setText(4, text)
+            it.setData(4, Qt.UserRole, float(key))
+            it.setForeground(4, QtGui.QBrush(QtGui.QColor(colour)))
+            it.setToolTip(4, tip)
+
+        def apply_filter(_t=None):
+            toks = filt.text().lower().split()
+            for it, c in items:
+                hay = f'{c.title} {c.band} {c.id} {c.description}'.lower()
+                it.setHidden(not all(t in hay for t in toks))
+        filt.textChanged.connect(apply_filter)
+
+        def failed(it, c, msg):
+            if 'NoSources' in msg:
+                mark(it, '0', '#94a3b8', 0, msg.partition(': ')[2])
+                info.setText(f'{c.title}: {msg.partition(": ")[2]}.')
+            else:
+                mark(it, '✗ no answer', '#f87171', -1, msg)
+                info.setText(f'{c.title}: {msg}')
+
+        def added(it, c, layer):
+            mark(it, f'✓ {len(layer)}', '#4ade80', len(layer))
+            info.setText(f'✓ {c.title}: {len(layer)} source{"s" if len(layer) != 1 else ""} drawn. Hover a marker for a '
+                         'summary, click it for the full entry.')
+
+        def add(pairs):
+            for it, c in pairs:
+                mark(it, '⏳', '#fbbf24')
+                self._sky_add_async(
+                    c.title, lambda h, nx, ny, c=c, w=wide.isChecked(): hccat.catalog_layer(c, h, nx, ny, w),
+                    lambda l, it=it, c=c: added(it, c, l), lambda m, it=it, c=c: failed(it, c, m))
+
+        def selected():
+            return [(it, c) for it, c in items if it.isSelected()]
+        tree.itemSelectionChanged.connect(lambda: add_btn.setEnabled(bool(tree.selectedItems())))
+        add_btn.clicked.connect(lambda: add(selected()))
+        tree.itemDoubleClicked.connect(lambda it, _c: add([p for p in items if p[0] is it]))
+
+        add_rows(hccat.PRESETS, True)
+        self._catalog_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+
+        def listed(cats):
+            add_rows(cats, False)
+            info.setText(f'{len(hccat.PRESETS)} common catalogs (★) and {len(cats)} VizieR tables cover this field. '
+                         'Double-click to add; click a column header to sort.')
+        try:
+            cone = self._sky_cube_cone()
+        except Exception as e:
+            info.setText(f'Cannot read the cube WCS: {e}')
+            return
+        self._sky_run(lambda: hccat.discover_catalogs(*cone), listed,
+                      lambda m: info.setText(f'The common catalogs are ready; the full list did not load ({m}).'))
+
+    def _show_survey_browser(self):
+        """Aladin-style browser of every image survey covering the cube's field
+        (CDS MocServer). Grouped by regime → collection, or a flat list sortable
+        by name / regime / band / pixel scale (click a column header; the
+        'Flat list' toggle goes back to the groups). Double-click or Add; each
+        fetch is shown in the list and on the progress bar."""
+        if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
+            self._sky_status('Load a cube first.')
+            return
+        existing = getattr(self, '_survey_dlg', None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            return
+        dlg = QDialog(self)
+        dlg.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.CustomizeWindowHint |
+                           Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
+        dlg.setModal(False)
+        dlg.setWindowTitle('Image Surveys covering this field')
+        dlg.resize(ui_px(820), ui_px(600))
+        lay = QVBoxLayout(dlg)
+
+        top = QHBoxLayout()
+        filt = QLineEdit()
+        filt.setPlaceholderText('Filter: name, ID, collection, band  (e.g. HST, WISE, 2MASS, radio)')
+        top.addWidget(filt, 1)
+        flat_btn = QPushButton('☰  Flat list (sortable)')
+        flat_btn.setCheckable(True)
+        flat_btn.setToolTip('Show every survey in one list, sortable by any column.\n'
+                            'Untick to go back to the regime / collection groups.')
+        expand_btn = QPushButton('Expand all')
+        collapse_btn = QPushButton('Collapse all')
+        for b in (flat_btn, expand_btn, collapse_btn):
+            b.setStyleSheet(self._SKY_BTN_QSS)
+            top.addWidget(b)
+        lay.addLayout(top)
+
+        status = QLabel('Searching the CDS MocServer for surveys covering the cube…')
+        status.setWordWrap(True)
+        lay.addWidget(status)
+
+        split = QtWidgets.QSplitter(Qt.Horizontal)
+        tree = QtWidgets.QTreeWidget()
+        tree.setColumnCount(4)
+        tree.setHeaderLabels(['Survey', 'Regime', 'Band', 'Pixel'])
+        tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        tree.setUniformRowHeights(True)
+        tree.setStyleSheet(_tree_branch_qss())        # legible ▸/▾ on the dark theme
+        hdr = tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        for c in (1, 2, 3):
+            hdr.setSectionResizeMode(c, QtWidgets.QHeaderView.ResizeToContents)
+        hdr.setSectionsClickable(True)
+        hdr.setToolTip('Click a column to sort by it (switches to the flat list)')
+        details = QtWidgets.QTextBrowser()
+        details.setOpenExternalLinks(True)
+        split.addWidget(tree)
+        split.addWidget(details)
+        split.setSizes([ui_px(540), ui_px(280)])
+        lay.addWidget(split, 1)
+
+        prog_row = QHBoxLayout()
+        prog = QtWidgets.QProgressBar()
+        prog.setTextVisible(True)
+        prog.setFixedHeight(ui_px(16))
+        prog.hide()
+        prog_lbl = QLabel('')
+        prog_lbl.setWordWrap(True)
+        prog_row.addWidget(prog, 1)
+        prog_row.addWidget(prog_lbl, 2)
+        lay.addLayout(prog_row)
+
+        bottom = QHBoxLayout()
+        res_combo = QComboBox()
+        res_combo.addItems(['Native resolution (sharp)', 'Cube pixel grid (fast, small)'])
+        res_combo.setCurrentIndex(0 if getattr(self, '_sky_resolution', 'native') == 'native' else 1)
+        res_combo.setStyleSheet(self._SKY_COMBO_QSS)
+        add_btn = QPushButton('Add selected as layer(s)')
+        add_btn.setStyleSheet(self._SKY_BTN_QSS)
+        add_btn.setEnabled(False)
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(dlg.close)
+        bottom.addWidget(QLabel('Fetch at:'))
+        bottom.addWidget(res_combo)
+        bottom.addStretch()
+        bottom.addWidget(add_btn)
+        bottom.addWidget(close_btn)
+        lay.addLayout(bottom)
+
+        state = {'surveys': [], 'flat': False}
+        surveys_by_item = {}
+        # Per survey: 'fetching' | 'added' | 'failed'. Surveys already in the stack
+        # start as 'added'.
+        fetch_state = {l.source.get('id'): 'added' for l in self.sky.sky_layers()
+                       if l.kind == 'image' and l.source.get('kind') == 'hips'}
+        _MARK = {'fetching': ('⏳ ', '#fbbf24'), 'added': ('✓ ', '#4ade80'), 'failed': ('✗ ', '#f87171')}
+        _regime_rank = {r: i for i, r in enumerate(hcsky.REGIMES)}
+
+        def decorate(item, s):
+            mark, colour = _MARK.get(fetch_state.get(s.id), ('', None))
+            item.setText(0, mark + s.title)
+            brush = QtGui.QBrush(QtGui.QColor(colour)) if colour else QtGui.QBrush()
+            for c in range(4):
+                item.setForeground(c, brush)
+
+        def leaf(s):
+            pix = f'{s.pixscale_arcsec:.3g}″' if np.isfinite(s.pixscale_arcsec) else ''
+            it = _SortItem([s.title, s.regime, s.band, pix])
+            it.setToolTip(0, f'{s.title}\n{s.id}\n{"colour (PNG/JPEG)" if s.is_colour else "FITS data"}')
+            big = float('inf')
+            it.setData(0, Qt.UserRole, s.title.lower())
+            it.setData(1, Qt.UserRole, (_regime_rank.get(s.regime, 99), s.group.lower()))
+            it.setData(2, Qt.UserRole, float(s.em_min) if np.isfinite(s.em_min) else big)
+            it.setData(3, Qt.UserRole, float(s.pixscale_arcsec) if np.isfinite(s.pixscale_arcsec) else big)
+            surveys_by_item[id(it)] = s
+            decorate(it, s)
+            return it
+
+        def populate():
+            tree.setSortingEnabled(False)
+            tree.clear()
+            surveys_by_item.clear()
+            surveys = state['surveys']
+            tree.setColumnHidden(1, not state['flat'])
+            tree.setRootIsDecorated(not state['flat'])
+            if state['flat']:
+                for s in surveys:
+                    tree.addTopLevelItem(leaf(s))
+                tree.setSortingEnabled(True)
+                tree.sortByColumn(max(tree.sortColumn(), 0), tree.header().sortIndicatorOrder())
+            else:
+                for regime, groups in hcsky.group_surveys(surveys).items():
+                    n = sum(len(v) for v in groups.values())
+                    r_item = QtWidgets.QTreeWidgetItem([f'{regime}  ({n})', '', '', ''])
+                    tree.addTopLevelItem(r_item)
+                    for group, items in groups.items():
+                        parent = r_item
+                        if len(groups) > 1 or len(items) > 1:
+                            parent = QtWidgets.QTreeWidgetItem([f'{group}  ({len(items)})', '', '', ''])
+                            r_item.addChild(parent)
+                        for s in items:
+                            parent.addChild(leaf(s))
+            expand_btn.setEnabled(not state['flat'])
+            collapse_btn.setEnabled(not state['flat'])
+            apply_filter(filt.text())
+
+        def apply_filter(text):
+            text = text.strip().lower()
+
+            def walk(item):
+                s = surveys_by_item.get(id(item))
+                if s is not None:
+                    hay = f'{s.title} {s.id} {s.group} {s.regime} {s.band}'.lower()
+                    show = not text or all(tok in hay for tok in text.split())
+                else:
+                    show = False
+                    for i in range(item.childCount()):
+                        show |= walk(item.child(i))
+                    if text and show:
+                        item.setExpanded(True)
+                item.setHidden(not show)
+                return show
+            for i in range(tree.topLevelItemCount()):
+                walk(tree.topLevelItem(i))
+        filt.textChanged.connect(apply_filter)
+
+        def set_flat(on, sort_col=None):
+            state['flat'] = bool(on)
+            flat_btn.blockSignals(True)
+            flat_btn.setChecked(state['flat'])
+            flat_btn.blockSignals(False)
+            populate()
+            if state['flat'] and sort_col is not None:
+                tree.sortByColumn(sort_col, Qt.AscendingOrder)
+        flat_btn.toggled.connect(lambda on: set_flat(on))
+        # Clicking a column header in the grouped view = "sort by this": go flat.
+        hdr.sectionClicked.connect(lambda col: None if state['flat'] else set_flat(True, col))
+        expand_btn.clicked.connect(tree.expandAll)
+        collapse_btn.clicked.connect(tree.collapseAll)
+
+        def items_for(survey_id):
+            found = []
+
+            def walk(item):
+                s = surveys_by_item.get(id(item))
+                if s is not None and s.id == survey_id:
+                    found.append((item, s))
+                for i in range(item.childCount()):
+                    walk(item.child(i))
+            for i in range(tree.topLevelItemCount()):
+                walk(tree.topLevelItem(i))
+            return found
+
+        def mark(survey_id, st):
+            fetch_state[survey_id] = st
+            try:
+                for item, s in items_for(survey_id):
+                    decorate(item, s)
+            except RuntimeError:
+                pass        # the browser was closed
+
+        def selected_surveys():
+            return [surveys_by_item[id(it)] for it in tree.selectedItems() if id(it) in surveys_by_item]
+
+        def show_details():
+            sel = selected_surveys()
+            add_btn.setEnabled(bool(sel))
+            add_btn.setText(f'Add {len(sel)} selected as layers' if len(sel) > 1
+                            else 'Add selected as layer')
+            if not sel:
+                details.setHtml('')
+                return
+            s = sel[0]
+            cov = (f'{100 * s.sky_fraction:.3g}% of the sky' if np.isfinite(s.sky_fraction) else '?')
+            desc = (s.description[:700] + '…') if len(s.description) > 700 else s.description
+            details.setHtml(
+                f'<b>{s.title}</b><br><tt>{s.id}</tt><br><br>'
+                f'<b>Regime:</b> {s.regime} / {s.group}<br>'
+                f'<b>Band:</b> {s.band or "?"}<br>'
+                f'<b>Native pixel:</b> {s.pixscale_arcsec:.3g}″<br>'
+                f'<b>Data:</b> {"colour image (PNG/JPEG)" if s.is_colour else "FITS values"}<br>'
+                f'<b>Frame:</b> {s.frame or "?"}<br><b>Coverage:</b> {cov}<br>'
+                + (f'<b>Credit:</b> {s.copyright}<br>' if s.copyright else '')
+                + f'<br>{desc}')
+        tree.itemSelectionChanged.connect(show_details)
+
+        # ── adding, with progress ─────────────────────────────────────────
+        batch = {'n': 0, 'ok': 0, 'bad': 0}
+
+        def finish_one(s, ok, msg=''):
+            batch['ok' if ok else 'bad'] += 1
+            mark(s.id, 'added' if ok else 'failed')
+            done_n = batch['ok'] + batch['bad']
+            try:
+                prog.setValue(done_n)
+                if done_n < batch['n']:
+                    prog_lbl.setText(f'{"✓ Added" if ok else "✗ Failed"}: {s.title}'
+                                     + (f' — {msg}' if msg else '')
+                                     + f'   ({batch["n"] - done_n} still fetching)')
+                else:
+                    prog_lbl.setText(f'✓ Finished — added {batch["ok"]} of {batch["n"]}'
+                                     + (f', {batch["bad"]} failed' if batch['bad'] else '')
+                                     + '. New layers are on top in the Sky Layers window.')
+                    prog.setFormat('done')
+            except RuntimeError:
+                pass
+
+        def add(sel=None):
+            sel = [s for s in (sel or selected_surveys())]
+            if not sel:
+                return
+            res = 'native' if res_combo.currentIndex() == 0 else 'cube'
+            if batch['ok'] + batch['bad'] >= batch['n']:     # previous batch finished: new one
+                batch.update(n=0, ok=0, bad=0)
+            batch['n'] += len(sel)
+            prog.setRange(0, batch['n'])
+            prog.setValue(batch['ok'] + batch['bad'])
+            prog.setFormat('%v / %m')
+            prog.show()
+            prog_lbl.setText(f'Fetching {len(sel)} survey{"s" if len(sel) > 1 else ""} at {res} '
+                             f'resolution… (native HST-class layers take ~15 s)')
+            for s in sel:
+                mark(s.id, 'fetching')
+                self._add_hips_layer(s.id, s.title, fmt=s.fmt, pixscale_arcsec=s.pixscale_arcsec,
+                                     resolution=res,
+                                     on_done=lambda _l, s=s: finish_one(s, True),
+                                     on_fail=lambda m, s=s: finish_one(s, False, m))
+        add_btn.clicked.connect(lambda: add())
+        tree.itemDoubleClicked.connect(
+            lambda it, _c: add([surveys_by_item[id(it)]]) if id(it) in surveys_by_item else None)
+
+        def got(surveys):
+            state['surveys'] = surveys
+            n_img = sum(1 for s in surveys if s.regime not in ('Density maps', 'Outreach'))
+            status.setText(f'{n_img} image surveys (+{len(surveys) - n_img} density / outreach maps) '
+                           f'cover this field. Double-click to add; Ctrl/Shift-click for several; '
+                           f'click a column header to sort.')
+            populate()
+
+        try:
+            ra, dec, r = self._sky_cube_cone()
+        except Exception as e:
+            status.setText(f'Cannot read the cube WCS: {e}')
+            ra = None
+        if ra is not None:
+            self._sky_run(lambda: hcsky.discover_surveys(ra, dec, r), got,
+                          lambda m: status.setText(f'Survey search failed: {m}'))
+        self._survey_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+
+    # ── the floating Sky Layers window ──────────────────────────────────────
+    def _show_bkg_image_dialog(self):
+        """Open the modeless Sky Layers window (Cube → Background Image…, 🌌 Bkg)."""
+        existing = getattr(self, '_sky_dlg', None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            self._sky_refresh_rows()
             return
         dialog = QDialog(self)
         dialog.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint |
@@ -3314,121 +4752,195 @@ class ViewerWindow(QMainWindow):
                               Qt.WindowCloseButtonHint)
         dialog.setModal(False)
         dialog.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        dialog.setWindowTitle('Background Image & WCS Alignment')
-        dialog.setMinimumWidth(ui_px(380))
+        dialog.setWindowTitle('Sky Layers')
+        dialog.setMinimumWidth(ui_px(440))
         layout = QVBoxLayout(dialog)
         layout.setSpacing(6)
+        if not hasattr(self, '_sky_selected'):
+            self._sky_selected = 'cube'
 
-        # ── Band selection ────────────────────────────────────────────────────
-        layout.addWidget(QLabel('Select HST HiPS band:'))
-        _hips_i = 'https://alaskybis.cds.unistra.fr/HST-hips/filter_I_hips/'
-        _hips_b = 'https://alaskybis.cds.unistra.fr/HST-hips/filter_B_hips/'
-        i_btn   = QPushButton('HST  I-band');  i_btn.setFixedHeight(ui_px(30))
-        b_btn   = QPushButton('HST  B-band');  b_btn.setFixedHeight(ui_px(30))
-        # Reference the CXC HiPS by its Aladin HiPS ID; the CDS hips2fits service
-        # resolves it to a fast mirror (~0.8 s vs ~4.7 s hitting the Harvard FTP
-        # host). 903.9 sq deg coverage, PNG/RGB tiles.
-        _hips_cxo = 'cxc.harvard.edu/P/cda/hips/allsky/rgb'
-        cxo_btn = QPushButton('Chandra X-ray (broadband RGB)'); cxo_btn.setFixedHeight(ui_px(30))
-        clr_btn = QPushButton('Clear background'); clr_btn.setFixedHeight(ui_px(26))
-        layout.addWidget(i_btn)
-        layout.addWidget(b_btn)
-        layout.addWidget(cxo_btn)
-        layout.addWidget(clr_btn)
-        status = QLabel(''); status.setWordWrap(True)
+        # ── add layers ─────────────────────────────────────────────────────
+        head = QHBoxLayout()
+        head.addWidget(QLabel('Add a layer:'))
+        head.addStretch()
+        head.addWidget(QLabel('Resolution:'))
+        res_combo = QComboBox()
+        res_combo.addItems(['Native (sharp)', 'Cube grid'])
+        res_combo.setToolTip('Native: the survey\'s own pixels, up to 8× finer than the cube '
+                             '(≤3000 px a side).\nCube grid: resampled onto the cube\'s pixels '
+                             '(small and fast, but blurs HST/JWST).')
+        res_combo.setStyleSheet(self._SKY_COMBO_QSS)
+        res_combo.setCurrentIndex(0 if getattr(self, '_sky_resolution', 'native') == 'native' else 1)
+        res_combo.currentIndexChanged.connect(
+            lambda i: setattr(self, '_sky_resolution', 'native' if i == 0 else 'cube'))
+        head.addWidget(res_combo)
+        layout.addLayout(head)
+        survey_btn = QPushButton('🔭  Browse all surveys covering this field…')
+        survey_btn.setFixedHeight(ui_px(28))
+        survey_btn.setStyleSheet(self._SKY_BTN_QSS)
+        survey_btn.setToolTip('Every HiPS image survey whose coverage includes the cube '
+                              '(CDS MocServer — the list Aladin shows), from γ-rays to radio')
+        survey_btn.clicked.connect(self._show_survey_browser)
+        layout.addWidget(survey_btn)
+        more = QHBoxLayout()
+        for _t, _tip, _fn in (
+                ('🛰  Archive images of this target…', 'Individual observations from MAST (HST, JWST…), ESO, '
+                 'IRSA, Chandra and HEASARC', self._show_archive_browser),
+                ('📂  Local FITS…', 'A FITS image on your disk, lined up with the cube by its sky coordinates',
+                 self._add_local_fits)):
+            b = QPushButton(_t)
+            b.setFixedHeight(ui_px(28))
+            b.setStyleSheet(self._SKY_BTN_QSS)
+            b.setToolTip(_tip)
+            b.clicked.connect(lambda _c=False, f=_fn: f())
+            more.addWidget(b, 2 if 'Archive' in _t else 1)
+        layout.addLayout(more)
+        cat_btn = QPushButton('✴  Catalog sources in this field…')
+        cat_btn.setFixedHeight(ui_px(28))
+        cat_btn.setStyleSheet(self._SKY_BTN_QSS)
+        cat_btn.setToolTip('SIMBAD, NED, Gaia, Pan-STARRS, 2MASS, WISE, Chandra… and every VizieR table '
+                           'covering the cube, drawn as markers')
+        cat_btn.clicked.connect(self._show_catalog_browser)
+        layout.addWidget(cat_btn)
+        presets = QtWidgets.QGridLayout()
+        presets.setSpacing(4)
+        for i, (_name, _hips, _fmt) in enumerate(hcsky.PRESETS):
+            b = QPushButton(_name)
+            b.setFixedHeight(ui_px(26))
+            b.setToolTip(f'HiPS {_hips}')
+            b.clicked.connect(lambda _c=False, h=_hips, n=_name, f=_fmt:
+                              self._add_hips_layer(h, n, f))
+            presets.addWidget(b, i // 3, i % 3)
+        layout.addLayout(presets)
+        status = QLabel('')
+        status.setWordWrap(True)
         layout.addWidget(status)
+        busy = QLabel('')
+        busy.setStyleSheet('color:#fbbf24;')
+        layout.addWidget(busy)
+        self._sky_status_lbl = status
+        self._sky_busy_lbl = busy
+
+        # ── the stack (top of the list = drawn on top) ─────────────────────
+        layout.addWidget(QLabel('Layers (top = drawn on top; drag ⠿ to reorder):'))
+        rows_host = QWidget()
+        self._sky_rows_layout = QVBoxLayout(rows_host)
+        self._sky_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._sky_rows_layout.setSpacing(2)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(rows_host)
+        scroll.setMinimumHeight(ui_px(110))
+        scroll.setMaximumHeight(ui_px(230))
+        layout.addWidget(scroll)
 
         sep = QFrame(); sep.setFrameShape(QFrame.HLine); sep.setFrameShadow(QFrame.Sunken)
         layout.addWidget(sep)
 
-        # ── Display settings ──────────────────────────────────────────────────
-        layout.addWidget(QLabel('Background display settings:'))
+        # ── display settings of the selected image layer ───────────────────
+        self._sky_props_title = QLabel('Selected layer:')
+        self._sky_props_title.setWordWrap(True)
+        layout.addWidget(self._sky_props_title)
+        props = QWidget()
+        pform = QtWidgets.QFormLayout(props)
+        pform.setContentsMargins(0, 0, 0, 0)
 
-        _combo_qss = (
-            "QComboBox { color: #eff0f1; background-color: #3c3f41; border: 1px solid #555; padding: 0 4px; }"
-            "QComboBox::drop-down { border: none; }"
-            "QComboBox QAbstractItemView { color: #eff0f1; background-color: #3c3f41;"
-            "  selection-background-color: #d7801a; selection-color: #000; border: 1px solid #555; }"
-        )
+        def _combo(items):
+            c = QComboBox()
+            c.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            c.addItems(items)
+            c.setStyleSheet(self._SKY_COMBO_QSS)
+            return c
+        w_cmap = _combo(['gray', 'gray_r', 'viridis', 'plasma', 'inferno', 'magma', 'hot',
+                         'cool', 'Blues', 'Reds', 'Greens', 'bwr', 'seismic'])
+        w_scale = _combo(['Linear', 'Log', 'Square root', 'Asinh'])
+        w_stretch = _combo(['minmax', '99.9%', '99.5%', '99%', '98%', '95%', 'zscale'])
+        w_stretch.setToolTip('Clip level (zscale = DS9-style)')
+        w_bright = QtWidgets.QSlider(Qt.Horizontal); w_bright.setRange(-100, 100)
+        w_contrast = QtWidgets.QSlider(Qt.Horizontal); w_contrast.setRange(10, 300)
+        pform.addRow('Colormap:', w_cmap)
+        pform.addRow('Scale:', w_scale)
+        pform.addRow('Stretch:', w_stretch)
+        pform.addRow('Brightness:', w_bright)
+        pform.addRow('Contrast:', w_contrast)
+        layout.addWidget(props)
+        cprops = QWidget()
+        cform = QtWidgets.QFormLayout(cprops)
+        cform.setContentsMargins(0, 0, 0, 0)
+        c_colour = QPushButton()
+        c_colour.setFixedHeight(ui_px(22))
+        c_marker = _combo(list(self._SKY_MARKERS))
+        c_size = QtWidgets.QSlider(Qt.Horizontal); c_size.setRange(3, 30)
+        c_labels = QCheckBox('Show names')
+        c_table = QPushButton('Table of sources…')
+        c_table.setStyleSheet(self._SKY_BTN_QSS)
+        cform.addRow('Colour:', c_colour)
+        cform.addRow('Marker:', c_marker)
+        cform.addRow('Size:', c_size)
+        c_row = QHBoxLayout()
+        c_row.addWidget(c_labels)
+        c_row.addWidget(c_table, 1)
+        cform.addRow('', c_row)
+        cprops.hide()
+        layout.addWidget(cprops)
+        self._sky_prop_widgets = dict(cmap=w_cmap, scale=w_scale, stretch=w_stretch,
+                                      bright=w_bright, contrast=w_contrast, box=props, cbox=cprops,
+                                      colour=c_colour, marker=c_marker, size=c_size, labels=c_labels)
 
-        # Colormap
-        cmap_row = QHBoxLayout()
-        cmap_row.addWidget(QLabel('Colormap:'))
-        bkg_cmap_combo = QComboBox()
-        bkg_cmap_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        bkg_cmap_combo.addItems(['gray','gray_r','viridis','plasma','inferno','magma','hot','cool','Blues','Reds','Greens','bwr','seismic'])
-        bkg_cmap_combo.setCurrentText(getattr(self, '_bkg_cmap', 'gray'))
-        bkg_cmap_combo.setStyleSheet(_combo_qss)
-        cmap_row.addWidget(bkg_cmap_combo)
-        layout.addLayout(cmap_row)
+        def _apply_catalog_props():
+            layer = self.sky.get(getattr(self, '_sky_selected', None))
+            if layer is None or layer.kind != 'catalog':
+                return
+            layer.marker = self._SKY_MARKERS[c_marker.currentText()]
+            layer.size = c_size.value()
+            layer.labels = c_labels.isChecked()
+            self._render_sky_layers()
 
-        # Scale (transfer function)
-        scale_row = QHBoxLayout()
-        scale_row.addWidget(QLabel('Scale:'))
-        bkg_scale_combo = QComboBox()
-        bkg_scale_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        bkg_scale_combo.addItems(['Linear','Log','Square root','Asinh'])
-        bkg_scale_combo.setCurrentText(getattr(self, '_bkg_scale', 'Linear'))
-        bkg_scale_combo.setStyleSheet(_combo_qss)
-        scale_row.addWidget(bkg_scale_combo)
-        layout.addLayout(scale_row)
+        def _pick_colour():
+            layer = self.sky.get(getattr(self, '_sky_selected', None))
+            if layer is None or layer.kind != 'catalog':
+                return
+            col = QtWidgets.QColorDialog.getColor(QtGui.QColor(layer.color), dialog, 'Marker colour')
+            if col.isValid():
+                layer.color = col.name()
+                self._render_sky_layers()
+                self._sky_refresh_rows()
+        c_colour.clicked.connect(_pick_colour)
+        c_marker.currentTextChanged.connect(lambda _t: _apply_catalog_props())
+        c_size.valueChanged.connect(lambda _v: _apply_catalog_props())
+        c_labels.toggled.connect(lambda _v: _apply_catalog_props())
+        c_table.clicked.connect(lambda: self._show_catalog_table(self.sky.get(self._sky_selected)))
 
-        # Stretch (clip level) — mirrors the cube's stretch menu.
-        stretch_row = QHBoxLayout()
-        stretch_row.addWidget(QLabel('Stretch:'))
-        bkg_stretch_combo = QComboBox()
-        bkg_stretch_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        bkg_stretch_combo.addItems(['minmax','99.9%','99.5%','99%','98%','95%','zscale'])
-        bkg_stretch_combo.setCurrentText(getattr(self, '_bkg_stretch', '99%'))
-        bkg_stretch_combo.setToolTip('Background clip level (zscale = DS9-style)')
-        bkg_stretch_combo.setStyleSheet(_combo_qss)
-        stretch_row.addWidget(bkg_stretch_combo)
-        layout.addLayout(stretch_row)
+        def _apply_props():
+            layer = self.sky.get(getattr(self, '_sky_selected', None))
+            if layer is None or layer.kind != 'image':
+                return
+            layer.cmap = w_cmap.currentText()
+            layer.scale = w_scale.currentText()
+            layer.stretch = w_stretch.currentText()
+            self._render_sky_layers()
 
-        # Brightness slider
-        bright_row = QHBoxLayout()
-        bright_row.addWidget(QLabel('Brightness:'))
-        bkg_bright_slider = QtWidgets.QSlider(Qt.Horizontal)
-        bkg_bright_slider.setRange(-100, 100)
-        bkg_bright_slider.setValue(int(getattr(self, '_bkg_brightness', 0.0) * 100))
-        bkg_bright_slider.setFixedHeight(ui_px(20))
-        bright_row.addWidget(bkg_bright_slider)
-        layout.addLayout(bright_row)
+        def _apply_bc_sliders():
+            layer = self.sky.get(getattr(self, '_sky_selected', None))
+            if layer is None or layer.kind != 'image':
+                return
+            layer.brightness = w_bright.value() / 100.0
+            layer.contrast = w_contrast.value() / 100.0
+            self._sky_apply_bc(layer)          # colour limits only: instant
+        for w in (w_cmap, w_scale, w_stretch):
+            w.currentTextChanged.connect(lambda _t: _apply_props())
+        for w in (w_bright, w_contrast):
+            w.valueChanged.connect(lambda _v: _apply_bc_sliders())
 
-        # Contrast slider
-        contrast_row = QHBoxLayout()
-        contrast_row.addWidget(QLabel('Contrast:'))
-        bkg_contrast_slider = QtWidgets.QSlider(Qt.Horizontal)
-        bkg_contrast_slider.setRange(10, 300)
-        bkg_contrast_slider.setValue(int(getattr(self, '_bkg_contrast', 1.0) * 100))
-        bkg_contrast_slider.setFixedHeight(ui_px(20))
-        contrast_row.addWidget(bkg_contrast_slider)
-        layout.addLayout(contrast_row)
+        sep2 = QFrame(); sep2.setFrameShape(QFrame.HLine); sep2.setFrameShadow(QFrame.Sunken)
+        layout.addWidget(sep2)
 
-        # Cube overlay opacity slider (synced with the toolbar slider so the user
-        # can fade the cube while aligning X/Y without closing this dialog)
-        opacity_row = QHBoxLayout()
-        opacity_row.addWidget(QLabel('Cube opacity:'))
-        dlg_opacity_slider = QtWidgets.QSlider(Qt.Horizontal)
-        dlg_opacity_slider.setRange(0, 100)
-        dlg_opacity_slider.setValue(self.cube_opacity_slider.value())
-        dlg_opacity_slider.setFixedHeight(ui_px(20))
-        dlg_opacity_slider.setToolTip('Fade the cube image (0% = background only, 100% = opaque cube)')
-        opacity_pct_lbl = QLabel(f'{self.cube_opacity_slider.value()}%')
-        opacity_pct_lbl.setMinimumWidth(ui_px(36))
-        dlg_opacity_slider.valueChanged.connect(
-            lambda v: [self.cube_opacity_slider.setValue(v), opacity_pct_lbl.setText(f'{v}%')])
-        opacity_row.addWidget(dlg_opacity_slider)
-        opacity_row.addWidget(opacity_pct_lbl)
-        layout.addLayout(opacity_row)
-
-        # Manual registration nudge (shifts the overlay by whole cube pixels to
-        # correct residual astrometric offsets between the cube WCS and the HST
-        # frame; the cube WCS itself is left untouched until it is updated).
+        # ── registration (shared by every sky layer) ───────────────────────
+        layout.addWidget(QLabel('Registration — all layers (the cube\'s own coordinates are off):'))
         _nudge_spin_qss = (
-            "QSpinBox { color:#eff0f1; background-color:#3c3f41; border:1px solid #555;"
+            "QAbstractSpinBox { color:#eff0f1; background-color:#3c3f41; border:1px solid #555;"
             "  padding:1px 4px; min-width:38px; }"
-            "QSpinBox::up-button, QSpinBox::down-button { width:0px; border:none; }"
+            "QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { width:0px; border:none; }"
         )
         _nudge_btn_qss = (
             "QPushButton { color:#eff0f1; background-color:#55585a; border:1px solid #666;"
@@ -3437,13 +4949,18 @@ class ViewerWindow(QMainWindow):
             "QPushButton:pressed { background-color:#ffa02f; }"
         )
 
-        def _make_nudge(val, tip):
-            # Spinbox flanked by explicit −/+ buttons. The built-in spinbox
-            # arrows don't render reliably under the dark stylesheet on macOS,
-            # so we hide them and drive the value with our own buttons.
-            sp = QtWidgets.QSpinBox()
+        def _make_nudge(val, tip, step=1):
+            # Spinbox flanked by explicit −/+ buttons: the built-in arrows do not
+            # render reliably under the dark stylesheet on macOS.
+            if step == 1:
+                sp = QtWidgets.QSpinBox()
+                val = int(val)
+            else:
+                sp = QtWidgets.QDoubleSpinBox()
+                sp.setDecimals(2)
+            sp.setSingleStep(step)
             sp.setRange(-500, 500)
-            sp.setValue(int(val))
+            sp.setValue(val)
             sp.setSuffix(' px')
             sp.setToolTip(tip)
             sp.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
@@ -3454,380 +4971,249 @@ class ViewerWindow(QMainWindow):
             for b in (minus, plus):
                 b.setFixedSize(ui_px(24), ui_px(24))
                 b.setStyleSheet(_nudge_btn_qss)
-            minus.setToolTip(tip); plus.setToolTip(tip)
-            minus.clicked.connect(lambda: sp.setValue(sp.value() - 1))
-            plus.clicked.connect(lambda: sp.setValue(sp.value() + 1))
+                b.setToolTip(tip)
+            minus.clicked.connect(lambda: sp.setValue(sp.value() - step))
+            plus.clicked.connect(lambda: sp.setValue(sp.value() + step))
             return sp, minus, plus
 
         offset_row = QHBoxLayout()
         offset_row.addWidget(QLabel('Align X:'))
-        bkg_dx_spin, dx_minus, dx_plus = _make_nudge(
-            getattr(self, '_bkg_dx', 0),
-            'Shift the background overlay left/right (cube pixels)')
-        offset_row.addWidget(dx_minus); offset_row.addWidget(bkg_dx_spin); offset_row.addWidget(dx_plus)
+        dx_spin, dx_minus, dx_plus = _make_nudge(self.sky.dx, 'Shift the sky layers left/right (cube pixels)')
+        offset_row.addWidget(dx_minus); offset_row.addWidget(dx_spin); offset_row.addWidget(dx_plus)
         offset_row.addSpacing(10)
         offset_row.addWidget(QLabel('Y:'))
-        bkg_dy_spin, dy_minus, dy_plus = _make_nudge(
-            getattr(self, '_bkg_dy', 0),
-            'Shift the background overlay up/down (cube pixels)')
-        offset_row.addWidget(dy_minus); offset_row.addWidget(bkg_dy_spin); offset_row.addWidget(dy_plus)
+        dy_spin, dy_minus, dy_plus = _make_nudge(self.sky.dy, 'Shift the sky layers up/down (cube pixels)')
+        offset_row.addWidget(dy_minus); offset_row.addWidget(dy_spin); offset_row.addWidget(dy_plus)
         offset_row.addStretch()
         layout.addLayout(offset_row)
 
-        # Write the current alignment into the cube's WCS (re-registers the cube
-        # to the background). Backs up the original WCS first so it can be
-        # restored. See _lock_in_wcs.
+        def _apply_nudge():
+            self.sky.dx, self.sky.dy = dx_spin.value(), dy_spin.value()
+            self._render_sky_layers()
+        dx_spin.valueChanged.connect(lambda _v: _apply_nudge())
+        dy_spin.valueChanged.connect(lambda _v: _apply_nudge())
+
+        # One layer's own shift, for an image whose astrometry is off (e.g. HST).
+        own_lbl = QLabel('Only the selected layer (that image\'s coordinates are off):')
+        layout.addWidget(own_lbl)
+        own_row = QHBoxLayout()
+        _tip = ('Moves this layer alone, in cube pixels. It is never written to the cube: '
+                '"Write to cube WCS" and "Export alignment" use the all-layers shift only.')
+        ox, ox_minus, ox_plus = _make_nudge(0, _tip, 0.25)
+        oy, oy_minus, oy_plus = _make_nudge(0, _tip, 0.25)
+        own_row.addWidget(QLabel('Align X:'))
+        for w in (ox_minus, ox, ox_plus):
+            own_row.addWidget(w)
+        own_row.addSpacing(10)
+        own_row.addWidget(QLabel('Y:'))
+        for w in (oy_minus, oy, oy_plus):
+            own_row.addWidget(w)
+        own_row.addStretch()
+        layout.addLayout(own_row)
+        self._sky_prop_widgets.update(own=(ox, oy), own_all=(own_lbl, ox, oy, ox_minus, ox_plus,
+                                                             oy_minus, oy_plus))
+
+        def _apply_own_nudge():
+            layer = self.sky.get(getattr(self, '_sky_selected', None))
+            if layer is not None and layer.kind != 'cube':
+                layer.dx, layer.dy = ox.value(), oy.value()
+                self._render_sky_layers()
+        ox.valueChanged.connect(lambda _v: _apply_own_nudge())
+        oy.valueChanged.connect(lambda _v: _apply_own_nudge())
+
         lock_row = QHBoxLayout()
-        lock_btn = QPushButton('💾 Update cube WCS from alignment')
-        lock_btn.setFixedHeight(ui_px(26))
-        lock_btn.setToolTip('Apply the Align X/Y shift to the cube FITS WCS so '
-                            'the cube is registered to the background '
-                            '(saves a backup of the original WCS first)')
-        lock_btn.setStyleSheet(
-            "QPushButton { background-color:#3c3f41; color:#eff0f1; border:1px solid #666;"
-            "  border-radius:3px; padding:2px 8px; }"
-            "QPushButton:hover { background-color:#d7801a; color:#000; }"
-        )
-        lock_row.addWidget(lock_btn)
-        restore_btn = QPushButton('↩ Revert cube WCS to original')
-        restore_btn.setFixedHeight(ui_px(26))
+        lock_btn = QPushButton('💾 Write to cube WCS')
+        lock_btn.setToolTip('Apply the Align X/Y shift to the cube FITS WCS so the cube is '
+                            'registered to the sky layers (saves a backup of the original WCS first)')
+        restore_btn = QPushButton('↩ Revert cube WCS')
         restore_btn.setToolTip('Undo the WCS update — restore the cube WCS from the saved backup')
-        restore_btn.setStyleSheet(
-            "QPushButton { background-color:#3c3f41; color:#eff0f1; border:1px solid #666;"
-            "  border-radius:3px; padding:2px 8px; }"
-            "QPushButton:hover { background-color:#55585a; }"
-        )
-        lock_row.addWidget(restore_btn)
         export_btn = QPushButton('📤 Export alignment')
-        export_btn.setFixedHeight(ui_px(26))
         export_btn.setToolTip('Write the Align X/Y shift, as a sky offset, to '
-                              '<cube>.hst_alignment.json beside the cube. The cube '
-                              'and its WCS are NOT changed and nothing needs refitting: '
-                              'plotting tools apply the offset when maps are drawn.')
-        export_btn.setStyleSheet(
-            "QPushButton { background-color:#3c3f41; color:#eff0f1; border:1px solid #666;"
-            "  border-radius:3px; padding:2px 8px; }"
-            "QPushButton:hover { background-color:#55585a; }"
-        )
-        lock_row.addWidget(export_btn)
+                              '<cube>.hst_alignment.json beside the cube. The cube and its WCS '
+                              'are NOT changed and nothing needs refitting: plotting tools apply '
+                              'the offset when maps are drawn.')
+        for b in (lock_btn, restore_btn, export_btn):
+            b.setFixedHeight(ui_px(26))
+            b.setStyleSheet(self._SKY_BTN_QSS)
+            b.setMinimumWidth(b.sizeHint().width())
+            lock_row.addWidget(b)
         lock_row.addStretch()
         layout.addLayout(lock_row)
+        lock_btn.clicked.connect(lambda: self._lock_in_wcs(dx_spin, dy_spin, status))
+        restore_btn.clicked.connect(lambda: self._restore_original_wcs(dx_spin, dy_spin, status))
+        export_btn.clicked.connect(lambda: self._export_alignment(dx_spin, dy_spin, status))
 
-        # ── Live update helpers ───────────────────────────────────────────────
-        def _apply_display():
-            self._bkg_cmap       = bkg_cmap_combo.currentText()
-            self._bkg_scale      = bkg_scale_combo.currentText()
-            self._bkg_stretch    = bkg_stretch_combo.currentText()
-            self._bkg_brightness = bkg_bright_slider.value() / 100.0
-            self._bkg_contrast   = bkg_contrast_slider.value() / 100.0
-            self._bkg_dx         = bkg_dx_spin.value()
-            self._bkg_dy         = bkg_dy_spin.value()
-            if getattr(self, '_bkg_data', None) is not None:
-                # Keep the live _bkg_artist reference so _draw_bkg_overlay can
-                # remove the previous image instead of leaking one per tick.
-                self._draw_bkg_overlay()
-
-        bkg_cmap_combo.currentTextChanged.connect(lambda _: _apply_display())
-        bkg_scale_combo.currentTextChanged.connect(lambda _: _apply_display())
-        bkg_stretch_combo.currentTextChanged.connect(lambda _: _apply_display())
-        bkg_bright_slider.valueChanged.connect(lambda _: _apply_display())
-        bkg_contrast_slider.valueChanged.connect(lambda _: _apply_display())
-        bkg_dx_spin.valueChanged.connect(lambda _: _apply_display())
-        bkg_dy_spin.valueChanged.connect(lambda _: _apply_display())
-
-        lock_btn.clicked.connect(
-            lambda: self._lock_in_wcs(bkg_dx_spin, bkg_dy_spin, status))
-        restore_btn.clicked.connect(
-            lambda: self._restore_original_wcs(bkg_dx_spin, bkg_dy_spin, status))
-        export_btn.clicked.connect(
-            lambda: self._export_alignment(bkg_dx_spin, bkg_dy_spin, status))
-
-        def _fetch(hips_url, label):
-            status.setText(f'Fetching {label} image…')
-            dialog.repaint()
-            try:
-                self._load_hips_background(hips_url, label, status, dialog)
-            except Exception as e:
-                status.setText(f'Error: {e}')
-
-        def _sync_from_main_slider(v):
-            dlg_opacity_slider.blockSignals(True)
-            dlg_opacity_slider.setValue(v)
-            dlg_opacity_slider.blockSignals(False)
-            opacity_pct_lbl.setText(f'{v}%')
-        self.cube_opacity_slider.valueChanged.connect(_sync_from_main_slider)
-        dialog.finished.connect(
-            lambda _res: self.cube_opacity_slider.valueChanged.disconnect(_sync_from_main_slider))
-
-        i_btn.clicked.connect(lambda: _fetch(_hips_i, 'HST I-band'))
-        cxo_btn.clicked.connect(lambda: _fetch(_hips_cxo, 'Chandra X-ray'))
-        b_btn.clicked.connect(lambda: _fetch(_hips_b, 'HST B-band'))
-        clr_btn.clicked.connect(lambda: [self._clear_bkg_image(), status.setText('Background cleared.')])
-
+        bottom = QHBoxLayout()
+        clr_btn = QPushButton('Remove all sky layers')
+        clr_btn.setStyleSheet(self._SKY_BTN_QSS)
+        clr_btn.clicked.connect(lambda: [self._clear_bkg_image(), status.setText('Sky layers cleared.')])
         close_btn = QPushButton('Close')
         close_btn.clicked.connect(dialog.close)
-        layout.addWidget(close_btn)
-        self._bkg_dlg = dialog
+        bottom.addWidget(clr_btn)
+        bottom.addStretch()
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+
+        self._sky_dlg = dialog
+        self._sky_refresh_rows()
+        dialog.setMinimumWidth(max(ui_px(440), layout.minimumSize().width()))
         dialog.show()
         dialog.raise_()
 
-    def _load_hips_background(self, hips_url, label, status_label, dialog):
-        """Fetch a HiPS cutout matched to the cube WCS and display it behind the cube."""
-        global FITS_HEADER, FITS_DATA
-
-        # Build a minimal WCS from the cube header
-        try:
-            from astropy.wcs import WCS as AstroWCS
-            from astropy.io.fits import Header as FITSHeader
-            # Use only the 2D spatial axes from the header
-            h = FITSHeader(FITS_HEADER)
-            # Make a clean 2-axis WCS header
-            wcs_keys = ['NAXIS1','NAXIS2','CRPIX1','CRPIX2','CRVAL1','CRVAL2',
-                        'CDELT1','CDELT2','CTYPE1','CTYPE2','CD1_1','CD1_2',
-                        'CD2_1','CD2_2','PC1_1','PC1_2','PC2_1','PC2_2']
-            wcs_h = FITSHeader()
-            wcs_h['NAXIS'] = 2
-            wcs_h['WCSAXES'] = 2
-            for k in wcs_keys:
-                if k in h:
-                    wcs_h[k] = h[k]
-            if 'NAXIS1' not in wcs_h and FITS_DATA is not None:
-                wcs_h['NAXIS1'] = FITS_DATA.shape[-1]
-                wcs_h['NAXIS2'] = FITS_DATA.shape[-2]
-            wcs2d = AstroWCS(wcs_h)
-            # Explicitly set pixel_shape so hips2fits uses the cube's spatial
-            # dimensions rather than falling back to its own default size.
-            _nx = int(wcs_h['NAXIS1']) if 'NAXIS1' in wcs_h else int(FITS_DATA.shape[-1])
-            _ny = int(wcs_h['NAXIS2']) if 'NAXIS2' in wcs_h else int(FITS_DATA.shape[-2])
-            wcs2d.pixel_shape = (_nx, _ny)  # FITS order: (NAXIS1, NAXIS2)
-
-            # Expand the footprint so we fetch a larger surrounding field than
-            # the cube itself. The viewport is left at the current zoom (see
-            # _draw_bkg_overlay); the user can zoom out to explore this wider
-            # field. Shift CRPIX so the same sky coords map into the padded
-            # grid, then enlarge pixel_shape.
-            BKG_FIELD_FACTOR = 3.0  # fetched field ≈ 3× the cube FOV per axis
-            pad_x = int(round(_nx * (BKG_FIELD_FACTOR - 1) / 2))
-            pad_y = int(round(_ny * (BKG_FIELD_FACTOR - 1) / 2))
-            big_nx = _nx + 2 * pad_x
-            big_ny = _ny + 2 * pad_y
-            try:
-                wcs2d.wcs.crpix = [wcs2d.wcs.crpix[0] + pad_x,
-                                   wcs2d.wcs.crpix[1] + pad_y]
-            except Exception:
-                pass
-            wcs2d.pixel_shape = (big_nx, big_ny)
-        except Exception as e:
-            if status_label: status_label.setText(f'WCS error: {e}')
+    def _sky_refresh_rows(self):
+        """Rebuild the layer rows (top of the stack first) and the property panel."""
+        table = getattr(self, '_cat_table', None)
+        if table is not None and table['dlg'].isVisible():
+            self._fill_catalog_table(table['layer'])
+        lay = getattr(self, '_sky_rows_layout', None)
+        dlg = getattr(self, '_sky_dlg', None)
+        if lay is None or dlg is None:
             return
+        while lay.count():
+            item = lay.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()
+                item.widget().deleteLater()
+        if self.sky.get(getattr(self, '_sky_selected', None)) is None:
+            self._sky_selected = 'cube'
+        for layer in reversed(self.sky.layers):
+            lay.addWidget(self._sky_row_widget(layer))
+        lay.addStretch()
+        self._sky_bind_props()
 
-        # Fetch via astroquery.hips2fits.query_with_wcs
-        try:
-            from astroquery.hips2fits import hips2fits
-            print(f"Querying hips2fits for: {hips_url}")
-            # PNG-only HiPS (e.g. Chandra CXC RGB) needs format='jpg'; FITS HiPS
-            # use 'fits'. Match any Chandra/CXC reference (FTP URL, HiPS ID, or
-            # CDS mirror).
-            _u = hips_url.lower()
-            _fmt = 'jpg' if ('cxc' in _u or 'chandra' in _u) else 'fits'
-            result = hips2fits.query_with_wcs(
-                hips=hips_url,
-                wcs=wcs2d,
-                format=_fmt,
-                min_cut=0.5,
-                max_cut=99.5,
-                stretch='linear',
-            )
-            # FITS → HDUList; JPG/PNG → numpy array
-            if _fmt == 'fits':
-                bkg_data = result[0].data if hasattr(result, '__getitem__') else result.data
-            else:
-                # JPG/PNG arrays are top-row-first (display order); FITS arrays
-                # are bottom-row-first. The overlay is drawn with origin='lower',
-                # so flip the image rows to match the FITS convention (otherwise
-                # the Chandra RGB appears vertically mirrored).
-                bkg_data = np.flipud(np.array(result))  # (ny, nx, 3) or (3, ny, nx)
-            print(f"hips2fits returned data shape: {np.array(bkg_data).shape}")
-        except ImportError:
-            # Fallback: plain HTTP fetch of the hips2fits endpoint
-            import urllib.request, io
-            nx = int(wcs2d.pixel_shape[0] if wcs2d.pixel_shape else
-                     FITS_DATA.shape[-1] if FITS_DATA is not None else 256)
-            ny = int(wcs2d.pixel_shape[1] if wcs2d.pixel_shape else
-                     FITS_DATA.shape[-2] if FITS_DATA is not None else 256)
-            ra  = float(wcs2d.wcs.crval[0])
-            dec = float(wcs2d.wcs.crval[1])
-            cdelt = abs(float(wcs2d.wcs.cdelt[0])) if wcs2d.wcs.cdelt[0] != 0 else 1/3600
-            fov = cdelt * max(nx, ny)
-            # Strip trailing slash for the hips parameter
-            _hips_param = hips_url.rstrip('/')
-            url = (f'https://alaskybis.cds.unistra.fr/hips-image-services/hips2fits?'
-                   f'hips={urllib.request.quote(_hips_param)}'
-                   f'&width={nx}&height={ny}&fov={fov:.6f}'
-                   f'&ra={ra:.6f}&dec={dec:.6f}&projection=TAN'
-                   f'&format=fits')
-            req = urllib.request.Request(url, headers={'User-Agent': 'HyperCube/1.0'})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                raw = r.read()
-            from astropy.io import fits as astrofits
-            with astrofits.open(io.BytesIO(raw)) as hdul:
-                bkg_data = hdul[0].data
+    def _sky_row_widget(self, layer):
+        """One stack row: visible ☐, name (click to select), opacity, ▲ ▼, ✕."""
+        row = QFrame()
+        row.setObjectName('skyRow')     # style the row only: QLabel is a QFrame too
+        selected = layer.id == getattr(self, '_sky_selected', None)
+        row.setStyleSheet("QFrame#skyRow { background:#2d3138; border:1px solid #d7801a; border-radius:3px; }"
+                          if selected else
+                          "QFrame#skyRow { background:#24272d; border:1px solid #2f343c; border-radius:3px; }")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(4, 2, 4, 2)
+        h.setSpacing(4)
+        h.addWidget(_DragGrip(self, layer.id))
+        vis = QCheckBox()
+        vis.setChecked(bool(layer.visible))
+        vis.setToolTip('Show / hide this layer')
+        vis.toggled.connect(lambda on, i=layer.id: self._sky_set_visible(i, on))
+        h.addWidget(vis)
+        name = QPushButton(('▣ ' if layer.kind == 'cube' else '✴ ' if layer.kind == 'catalog' else '')
+                           + layer.name + (f'  ({len(layer)})' if layer.kind == 'catalog' else ''))
+        name.setFlat(True)
+        name.setStyleSheet("QPushButton { text-align:left; border:none; color:%s; }"
+                           % (layer.color if layer.kind == 'catalog' else
+                              '#ffb347' if selected else '#eff0f1'))
+        name.setToolTip(self._sky_layer_tooltip(layer))
+        name.clicked.connect(lambda _c=False, i=layer.id: self._sky_select(i))
+        h.addWidget(name, 1)
+        op = QtWidgets.QSlider(Qt.Horizontal)
+        op.setRange(0, 100)
+        op.setValue(int(round(layer.opacity * 100)))
+        op.setFixedWidth(ui_px(90))
+        op.setToolTip('Opacity')
+        pct = QLabel(f'{op.value()}%')
+        pct.setMinimumWidth(ui_px(32))
 
-        if bkg_data is None:
-            if status_label: status_label.setText('No data returned.')
+        def _op(v, i=layer.id, lbl=pct):
+            lbl.setText(f'{v}%')
+            self._sky_set_opacity(i, v)
+        op.valueChanged.connect(_op)
+        h.addWidget(op)
+        h.addWidget(pct)
+        for sym, step, tip in (('▲', +1, 'Move up (drawn above the next layer)'),
+                               ('▼', -1, 'Move down')):
+            b = QPushButton(sym)
+            b.setFixedSize(ui_px(22), ui_px(22))
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, i=layer.id, s=step: self._sky_move(i, s))
+            h.addWidget(b)
+        rm = QPushButton('✕')
+        rm.setFixedSize(ui_px(22), ui_px(22))
+        rm.setEnabled(layer.kind != 'cube')
+        rm.setToolTip('Remove this layer' if layer.kind != 'cube' else 'The cube cannot be removed')
+        rm.clicked.connect(lambda _c=False, i=layer.id: self._sky_remove(i))
+        h.addWidget(rm)
+        return row
+
+    @staticmethod
+    def _sky_layer_tooltip(layer):
+        if layer.kind == 'cube':
+            return 'The data cube (its opacity is the α slider in the toolbar too)'
+        src = layer.source or {}
+        bits = [f"{src.get('kind', '?')}: {src.get('id', '')}"]
+        if layer.kind == 'image':
+            ny, nx = layer.data.shape[:2]
+            bits.append(f'{nx}×{ny} px{" RGB" if layer.is_rgb else ""}')
+        elif layer.kind == 'catalog':
+            bits.append(f'{len(layer)} sources, from {src.get("via", "?")}. Catalogs are always drawn above images.')
+        return '\n'.join(bits)
+
+    def _sky_select(self, layer_id):
+        self._sky_selected = layer_id
+        self._sky_refresh_rows()
+
+    def _sky_move(self, layer_id, step):
+        self.sky.move(layer_id, step)
+        self._render_sky_layers()
+        self._sky_refresh_rows()
+
+    def _sky_remove(self, layer_id):
+        self.sky.remove(layer_id)
+        self.__dict__.get('_sky_display_cache', {}).pop(layer_id, None)
+        if not self.sky.sky_layers():
+            self._clear_bkg_image()      # also restores full cube opacity
             return
+        self._render_sky_layers()
+        self._sky_refresh_rows()
 
-        # If RGB/RGBA (PNG HiPS like Chandra), convert to grayscale luminosity
-        bkg_data = np.array(bkg_data)
-        if bkg_data.ndim == 3:
-            if bkg_data.shape[0] in (3, 4):   # (bands, ny, nx) from astroquery
-                rgb = bkg_data[:3].astype(np.float64)
-            elif bkg_data.shape[2] in (3, 4): # (ny, nx, bands)
-                rgb = bkg_data[:, :, :3].astype(np.float64).transpose(2, 0, 1)
-            else:
-                rgb = bkg_data.astype(np.float64)
-            # ITU-R BT.601 luminosity
-            bkg_data = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-
-        # Resample to the enlarged grid at the cube's pixel scale (1 background
-        # pixel = 1 cube pixel) if hips2fits returned a different size — the CDS
-        # service ignores NAXIS1/NAXIS2 and uses its own default.
-        cube_ny = int(FITS_DATA.shape[-2])
-        cube_nx = int(FITS_DATA.shape[-1])
-        if bkg_data.shape != (big_ny, big_nx):
-            from scipy.ndimage import zoom as _zoom
-            zy = big_ny / bkg_data.shape[0]
-            zx = big_nx / bkg_data.shape[1]
-            # grid_mode=True aligns pixel *edges* (preserving the WCS footprint)
-            # rather than first/last pixel centres. The default (grid_mode=False)
-            # shrinks the footprint by a sub-pixel fraction and introduces a
-            # position-dependent shift, which misaligns the cube from the
-            # background whenever the returned size differs from the request.
-            bkg_data = _zoom(bkg_data.astype(float), (zy, zx),
-                             order=1, grid_mode=True, mode='nearest')
-            print(f"Background resampled to field shape: {bkg_data.shape}")
-
-        # Extent in cube-pixel coordinates: padded-grid pixel j maps to cube
-        # pixel j - pad, so the field extends `pad` pixels beyond the cube on
-        # every side. (imshow origin='lower' places pixel edges at ±0.5.)
-        self._bkg_extent = (-pad_x - 0.5, cube_nx + pad_x - 0.5,
-                            -pad_y - 0.5, cube_ny + pad_y - 0.5)
-
-        # Store and display
-        self._bkg_data = bkg_data.astype(np.float64)
-        self._bkg_label = label
-        self._draw_bkg_overlay()
-
-        if status_label:
-            status_label.setText(f'✓  {label} loaded ({bkg_data.shape[1]}×{bkg_data.shape[0]} px)')
-
-    def _draw_bkg_overlay(self):
-        """Render the background image and cube overlay on self.ax."""
-        if not hasattr(self, '_bkg_data') or self._bkg_data is None:
+    def _sky_bind_props(self):
+        """Point the display-settings panel at the selected layer (images only)."""
+        w = getattr(self, '_sky_prop_widgets', None)
+        if not w:
             return
-        if not hasattr(self, 'ax') or self.ax is None:
+        layer = self.sky.get(getattr(self, '_sky_selected', None))
+        is_img = layer is not None and layer.kind == 'image'
+        is_cat = layer is not None and layer.kind == 'catalog'
+        w['box'].setEnabled(is_img)
+        w['box'].setVisible(not is_cat)
+        w['cbox'].setVisible(is_cat)
+        for sp, v in zip(w['own'], (getattr(layer, 'dx', 0.0), getattr(layer, 'dy', 0.0))):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+        for b in w['own_all']:
+            b.setEnabled(is_img or is_cat)
+        if is_cat:
+            self._sky_props_title.setText(f'Selected catalog: {layer.name}   (hover a marker for a summary, '
+                                          'click it for the full entry)')
+            for key in ('marker', 'size', 'labels'):
+                w[key].blockSignals(True)
+            w['marker'].setCurrentText(next((k for k, m in self._SKY_MARKERS.items() if m == layer.marker), 'Circle'))
+            w['size'].setValue(int(layer.size))
+            w['labels'].setChecked(bool(layer.labels))
+            w['colour'].setStyleSheet(f'background:{layer.color}; border:1px solid #666; border-radius:3px;')
+            for key in ('marker', 'size', 'labels'):
+                w[key].blockSignals(False)
             return
-
-        bkg = self._bkg_data.copy()
-        # Clip level (stretch). Matches the cube's stretch menu: percentile
-        # clips or DS9-style zscale.
-        bmin, bmax = self._stretch_limits(bkg, getattr(self, '_bkg_stretch', '99%'))
-
-        # Apply scale (transfer function).
-        # Normalise to [0,1] FIRST, then stretch. Applying log/asinh to the raw
-        # data is ~linear when its values sit in a small range (e.g. HiPS
-        # cutouts), which is why "Log" looked identical to "Linear". The
-        # parametrised stretches below (astropy LogStretch a=1000 / AsinhStretch
-        # a=0.1 / SqrtStretch) bend consistently regardless of data magnitude.
-        scale = getattr(self, '_bkg_scale', 'Linear')
-        span = bmax - bmin
-        if span > 0:
-            bkg = np.clip((bkg - bmin) / span, 0, 1)
-        else:
-            bkg = np.zeros_like(bkg)
-
-        if scale == 'Log':
-            a = 1000.0
-            bkg = np.log(a * bkg + 1.0) / np.log(a + 1.0)
-        elif scale == 'Square root':
-            bkg = np.sqrt(bkg)
-        elif scale == 'Asinh':
-            a = 0.1
-            bkg = np.arcsinh(bkg / a) / np.arcsinh(1.0 / a)
-        # Linear: leave as-is
-
-        # Apply brightness and contrast
-        brightness = getattr(self, '_bkg_brightness', 0.0)
-        contrast   = getattr(self, '_bkg_contrast',   1.0)
-        mid = 0.5
-        bkg_norm = np.clip((bkg - mid) * contrast + mid + brightness, 0, 1)
-
-        # Preserve the current viewport so loading/redrawing a background never
-        # changes the zoom — the user can zoom out afterwards to explore the
-        # wider field that now extends beyond the cube.
-        prev_xlim = self.ax.get_xlim()
-        prev_ylim = self.ax.get_ylim()
-
-        # Remove any existing bkg artist
-        if hasattr(self, '_bkg_artist') and self._bkg_artist is not None:
-            try: self._bkg_artist.remove()
-            except: pass
-        # Use the stored field extent (larger than the cube) when available,
-        # falling back to the cube's extent for legacy data.
-        bkg_extent = getattr(self, '_bkg_extent', None)
-        if bkg_extent is None and self.ax.images:
-            bkg_extent = self.ax.images[0].get_extent()
-        # Apply the manual registration nudge (in cube pixels) on top of the
-        # WCS-derived extent.
-        dx = getattr(self, '_bkg_dx', 0)
-        dy = getattr(self, '_bkg_dy', 0)
-        if bkg_extent is not None and (dx or dy):
-            x0, x1, y0, y1 = bkg_extent
-            bkg_extent = (x0 + dx, x1 + dx, y0 + dy, y1 + dy)
-        self._bkg_artist = self.ax.imshow(
-            bkg_norm, origin='lower', cmap=getattr(self, '_bkg_cmap', 'gray'),
-            extent=bkg_extent,
-            zorder=0, alpha=1.0
-        )
-        # Set cube image alpha from slider
-        opacity = self.cube_opacity_slider.value() / 100.0
-        for img in self.ax.images:
-            if img is not self._bkg_artist:
-                img.set_alpha(opacity)
-                img.set_zorder(1)
-        # Restore the viewport (imshow can trigger an autoscale).
-        self.ax.set_xlim(prev_xlim)
-        self.ax.set_ylim(prev_ylim)
-        self.canvas.draw_idle()
-
-    def _cube_opacity_changed(self, value):
-        """Update cube overlay alpha when slider moves."""
-        if not hasattr(self, 'ax') or self.ax is None:
+        self._sky_props_title.setText(
+            f'Selected layer: {layer.name}   (left-drag in the cube view: ↔ brightness, ↕ contrast)'
+            if is_img else
+            'Selected: the cube (left-drag in the cube view adjusts it; select an image '
+            'layer to adjust that instead)')
+        if not is_img:
             return
-        alpha = value / 100.0
-        bkg_artist = getattr(self, '_bkg_artist', None)
-        for img in self.ax.images:
-            if img is not bkg_artist:
-                img.set_alpha(alpha)
-        self.canvas.draw_idle()
-
-    def _clear_bkg_image(self):
-        """Remove the background image and reset cube opacity."""
-        if hasattr(self, '_bkg_artist') and self._bkg_artist is not None:
-            try: self._bkg_artist.remove()
-            except: pass
-            self._bkg_artist = None
-        self._bkg_data = None
-        self._bkg_extent = None
-        # Restore full opacity on cube
-        if hasattr(self, 'ax') and self.ax is not None:
-            for img in self.ax.images:
-                img.set_alpha(1.0)
-            self.canvas.draw_idle()
-        if hasattr(self, '_cube_opacity_lbl'):
-            self._cube_opacity_lbl.setVisible(False)
-        self.cube_opacity_slider.setVisible(False)
-        self.cube_opacity_slider.setValue(100)
+        for key in ('cmap', 'scale', 'stretch', 'bright', 'contrast'):
+            w[key].blockSignals(True)
+        w['cmap'].setCurrentText(layer.cmap)
+        w['cmap'].setEnabled(not layer.is_rgb)
+        w['cmap'].setToolTip('Colour images keep their own colours' if layer.is_rgb else '')
+        w['scale'].setCurrentText(layer.scale)
+        w['stretch'].setCurrentText(layer.stretch)
+        w['bright'].setValue(int(round(layer.brightness * 100)))
+        w['contrast'].setValue(int(round(layer.contrast * 100)))
+        for key in ('cmap', 'scale', 'stretch', 'bright', 'contrast'):
+            w[key].blockSignals(False)
 
     # ── WCS re-registration ───────────────────────────────────────────────────
 
@@ -3917,18 +5303,15 @@ class ViewerWindow(QMainWindow):
                 h['CRPIX2'] = float(h['CRPIX2']) + dy
                 seen.append(h)
 
-        # Fold the nudge into the overlay extent so the view is unchanged, then
-        # zero the nudge (future fetches use the new WCS and need no offset).
-        ext_now = getattr(self, '_bkg_extent', None)
-        if ext_now is not None:
-            x0, x1, y0, y1 = ext_now
-            self._bkg_extent = (x0 + dx, x1 + dx, y0 + dy, y1 + dy)
-        self._bkg_dx = 0
-        self._bkg_dy = 0
+        # Fold the nudge into every sky layer's extent so the view is unchanged,
+        # then zero it (future fetches use the new WCS and need no offset).
+        self.sky.shift_extents(dx, dy)
+        self.sky.dx = 0
+        self.sky.dy = 0
         for sp in (dx_spin, dy_spin):
             sp.blockSignals(True); sp.setValue(0); sp.blockSignals(False)
-        if getattr(self, '_bkg_data', None) is not None:
-            self._draw_bkg_overlay()
+        if self.sky.sky_layers():
+            self._render_sky_layers()
 
         bkname = os.path.basename(self._wcs_backup_path() or '')
         if status_label:
@@ -3977,7 +5360,8 @@ class ViewerWindow(QMainWindow):
                 'cube': os.path.basename(path),
                 'cube_path': path,
                 'extension': ext,
-                'background': getattr(self, '_bkg_label', ''),
+                'background': ', '.join(l.name for l in self.sky.sky_layers()
+                                        if l.kind == 'image'),
                 'dx_pix': dx,
                 'dy_pix': dy,
                 'sky_shift_dra_arcsec': round(float(dra.to_value('arcsec')), 4),
@@ -4036,13 +5420,42 @@ class ViewerWindow(QMainWindow):
                     if k in new_hdr:
                         h[k] = new_hdr[k]
 
-        self._bkg_dx = 0
-        self._bkg_dy = 0
+        self.sky.dx = 0
+        self.sky.dy = 0
+        for l in self.sky.layers:            # catalogs follow the WCS by themselves
+            if l.kind == 'catalog':
+                l.locate(FITS_HEADER, int(FITS_DATA.shape[-1]), int(FITS_DATA.shape[-2]))
         for sp in (dx_spin, dy_spin):
             sp.blockSignals(True); sp.setValue(0); sp.blockSignals(False)
+        if self.sky.sky_layers():
+            self._render_sky_layers()
         if status_label:
-            status_label.setText('✓ Original WCS restored. Re-fetch the '
-                                 'background to realign to it.')
+            status_label.setText('✓ Original WCS restored. Re-add the '
+                                 'image layers to realign them to it.')
+
+    def _update_divider_grip(self):
+        """Widen and mark the cube/spectrum divider while one side is hidden.
+
+        At its normal 5 px it sits flush against the window edge, where the
+        window manager takes the drag as a window resize.
+        """
+        left, right = self.splitter.sizes()
+        hidden = left == 0 or right == 0
+        self._divider_grip.setText("▶" if left == 0 else "◀")
+        self._divider_grip.setVisible(hidden)
+        width = ui_px(18) if hidden else 5
+        if self.splitter.handleWidth() != width:
+            self.splitter.setHandleWidth(width)
+
+    def _reset_panel_layout(self):
+        """Bring back any panel hidden by dragging a divider to the edge."""
+        w = max(600, self.splitter.width())
+        self.splitter.setSizes([int(w * 0.37), int(w * 0.63)])
+        dock = self.fit_params_dock
+        if dock is not None and dock.isVisible():
+            h = max(400, self.right_splitter.height())
+            self.right_splitter.setSizes([int(h * 0.54), int(h * 0.46)])
+        self._update_divider_grip()
 
     def _cube_reset_view(self):
         """Reset the cube viewport to its state at FITS load time:
@@ -4154,17 +5567,23 @@ class ViewerWindow(QMainWindow):
                 spectrum = self.get_spectrum_at_spaxel(x, y)
                 self.update_spectrum_panel(spectrum)
                 
-                # Update red rectangle position
+                # Update red rectangle position (drawn by the blit in
+                # update_spaxel_overlay, not by a full canvas redraw)
                 self.red_rect.set_xy((x - 0.5, y - 0.5))
                 self.red_rect.set_visible(True)
-                self.canvas.draw_idle()
-                
+
                 # Always update the spaxel info overlay on the image
                 self.update_spaxel_overlay(x, y)
                 
-                # Update fit result buttons in the side panel (only when it exists)
+                # Update fit result buttons in the side panel (only when it exists).
+                # _hover_active lets rebuild_plot defer a pPXF re-fit until the
+                # cursor rests; clicks, edits and fits still compute at once.
                 if self.fit_params_window is not None:
-                    self.update_buttons(x, y)
+                    self._hover_active = True
+                    try:
+                        self.update_buttons(x, y)
+                    finally:
+                        self._hover_active = False
 
 
 
@@ -4588,6 +6007,14 @@ class ViewerWindow(QMainWindow):
                     else:
                         chosen = default
 
+                # Nothing HyperCube can ingest (e.g. a 2-D image)? Refuse BEFORE
+                # touching any state. The old fallback installed whatever the
+                # primary HDU held as FITS_DATA, so a 2-D image replaced the open
+                # cube and the next white-light redraw crashed the app.
+                if chosen is None and not self._fallback_hdu_usable(hdul):
+                    self._refuse_unloadable_fits(file_path, hdul)
+                    return
+
                 self._load_progress(18, 'Reading data…')
                 self.fits_path = file_path
                 self.fits_ext = 0
@@ -4701,6 +6128,36 @@ class ViewerWindow(QMainWindow):
                 else:
                     self.extract_observation_info()
                 self._load_progress(100)
+
+    @staticmethod
+    def _fallback_hdu_usable(hdul):
+        """Would the primary-HDU fallback get a spectrum (1-D) or a cube (3-D,
+        or 4-D with a single Stokes plane)? Anything else cannot be shown."""
+        try:
+            data = hdul[0].data if hdul[0].data is not None else (
+                hdul[1].data if len(hdul) > 1 else None)
+        except Exception:
+            return False
+        nd = getattr(data, 'ndim', 0)
+        return nd in (1, 3) or (nd == 4 and data.shape[0] == 1)
+
+    def _refuse_unloadable_fits(self, file_path, hdul):
+        """Explain why a FITS file was not opened; the current data stay loaded."""
+        parts = []
+        for i, hdu in enumerate(hdul):
+            shape = getattr(hdu, 'shape', None) or ()
+            name = str(hdu.name or ('PRIMARY' if i == 0 else f'EXT{i}'))
+            parts.append(f'  [{i}] {name}: '
+                         + (f'{len(shape)}-D image {tuple(shape)}' if shape else 'no data'))
+        has_2d = any(len(getattr(h, 'shape', ()) or ()) == 2 for h in hdul)
+        msg = (f'{os.path.basename(file_path)} has no spectrum or data cube that '
+               f'HyperCube can open:\n\n' + '\n'.join(parts[:12])
+               + ('\n  …' if len(parts) > 12 else '')
+               + ('\n\nIt holds 2-D images. To show one behind the cube, add it as a '
+                  'Sky Layer instead (Cube → Background Image… → Local FITS).' if has_2d else '')
+               + '\n\nNothing was changed: the data already open stay loaded.')
+        print(f'Not opened: {os.path.basename(file_path)} — no spectrum or cube.')
+        QMessageBox.warning(self, 'Cannot open this FITS file', msg)
 
     def _choose_fits_extension(self, file_path, cands, default):
         """Ask which extension of a multi-extension file to load.
@@ -4846,23 +6303,9 @@ class ViewerWindow(QMainWindow):
             cube['xlim'] = list(self.ax.get_xlim())
             cube['ylim'] = list(self.ax.get_ylim())
 
-        # Background overlay state (stores the image array for exact restore)
-        bkg = None
-        if getattr(self, '_bkg_data', None) is not None:
-            bkg = {
-                'data':       self._bkg_data,
-                'extent':     getattr(self, '_bkg_extent', None),
-                'label':      getattr(self, '_bkg_label', ''),
-                'cmap':       getattr(self, '_bkg_cmap', 'gray'),
-                'scale':      getattr(self, '_bkg_scale', 'Linear'),
-                'stretch':    getattr(self, '_bkg_stretch', '99%'),
-                'brightness': getattr(self, '_bkg_brightness', 0.0),
-                'contrast':   getattr(self, '_bkg_contrast', 1.0),
-                'dx':         getattr(self, '_bkg_dx', 0),
-                'dy':         getattr(self, '_bkg_dy', 0),
-                'opacity':    (self.cube_opacity_slider.value()
-                               if hasattr(self, 'cube_opacity_slider') else 100),
-            }
+        # Sky layers: the whole stack with its pixel data, so a session reopens
+        # offline exactly as saved (HyperCube_Sky.LayerStack.to_session).
+        sky_layers = self.sky.to_session()
 
         # Matplotlib artist references (lineactor / curveactor columns) cannot
         # be pickled; drop them. The rebuild path recreates the actors on load,
@@ -4893,7 +6336,7 @@ class ViewerWindow(QMainWindow):
             'current_spaxel':    getattr(self, 'current_spaxel', None),
             'init_guess_spaxel': getattr(self, '_init_guess_spaxel', None),
             'cube':              cube,
-            'bkg':               bkg,
+            'sky_layers':        sky_layers,
             # Per-spaxel model overrides + locked schema template
             'base_df_cont':      _strip_actors(base_df_cont),
             'base_df':           _strip_actors(base_df),
@@ -4903,6 +6346,7 @@ class ViewerWindow(QMainWindow):
             # Stellar (pPXF) results + optimal-template cache
             'df_stellar':        _strip_actors(df_stellar),
             'stellar_cache':     STELLAR_CACHE,
+            'stellar_baselines': STELLAR_BASELINES,
             # Measurement errors: store the *spec*, not the array — the cube is
             # reloaded from disk on restore. None ⇒ the empirical estimator.
             'error_spec':        ({k: ERROR_INFO.get(k)
@@ -5051,6 +6495,8 @@ class ViewerWindow(QMainWindow):
         if df_stellar is None:
             df_stellar = pd.DataFrame({})
         STELLAR_CACHE = session.get('stellar_cache', {}) or {}
+        STELLAR_BASELINES.clear()
+        STELLAR_BASELINES.update(session.get('stellar_baselines', {}) or {})
         # Back-compat: older sessions keyed the stellar cache by (x, y). The cache
         # is now keyed by (x, y, region_ID). If exactly one stellar region exists,
         # migrate the 2-tuple keys onto it; otherwise drop the ambiguous entries.
@@ -5124,22 +6570,20 @@ class ViewerWindow(QMainWindow):
         except Exception as e:
             print(f'Session: cube redraw issue: {e}')
 
-        # 5) Restore the background overlay.
-        bkg = session.get('bkg')
-        if bkg is not None and bkg.get('data') is not None:
-            self._bkg_data       = bkg['data']
-            self._bkg_extent     = bkg.get('extent')
-            self._bkg_label      = bkg.get('label', '')
-            self._bkg_cmap       = bkg.get('cmap', 'gray')
-            self._bkg_scale      = bkg.get('scale', 'Linear')
-            self._bkg_stretch    = bkg.get('stretch', '99%')
-            self._bkg_brightness = bkg.get('brightness', 0.0)
-            self._bkg_contrast   = bkg.get('contrast', 1.0)
-            self._bkg_dx         = bkg.get('dx', 0)
-            self._bkg_dy         = bkg.get('dy', 0)
-            if hasattr(self, 'cube_opacity_slider'):
-                self.cube_opacity_slider.setValue(int(bkg.get('opacity', 100)))
-            self._draw_bkg_overlay()
+        # 5) Restore the sky layers. Sessions saved before Sky Layers carry one
+        #    `bkg` dict; it becomes a single layer with the same settings.
+        if session.get('sky_layers'):
+            self.sky = hcsky.LayerStack.from_session(session['sky_layers'])
+        else:
+            self.sky = hcsky.LayerStack.from_legacy_background(session.get('bkg'))
+        self.__dict__.pop('_sky_display_cache', None)
+        self._sky_selected = 'cube'
+        if hasattr(self, 'cube_opacity_slider'):
+            self.cube_opacity_slider.blockSignals(True)
+            self.cube_opacity_slider.setValue(int(round(self.sky.cube.opacity * 100)))
+            self.cube_opacity_slider.blockSignals(False)
+        self._render_sky_layers()
+        self._sky_refresh_rows()
 
         # 6) Restore the exact viewport last (after all redraws).
         if getattr(self, 'ax', None) is not None and 'xlim' in cube and 'ylim' in cube:
@@ -5364,6 +6808,15 @@ class ViewerWindow(QMainWindow):
         global wavelengths, snr_map
 
         self._spaxel_mask = None  # drop any mask from a previously-loaded cube
+        self._spaxel_mask_saved = None
+        # Sky layers are positioned in the previous cube's pixel grid: start
+        # empty (a session restore installs its own stack after this load).
+        self.sky = hcsky.LayerStack()
+        self._sky_artists = []
+        self.__dict__.pop('_sky_display_cache', None)
+        self._sky_selected = 'cube'
+        self._sky_refresh_rows()
+        self._sync_mask_hud()
         # Collapsing every channel into the white-light image is the long pole
         # of a cube load, so the bar is stepped across it rather than around it.
         self.draw_image(FITS_DATA, cmap='gray', scale='linear', from_fits=True)
@@ -5618,6 +7071,73 @@ class ViewerWindow(QMainWindow):
         except Exception:
             pass
 
+    def _cube_animated(self):
+        """The hover artists drawn by blitting (see draw_image)."""
+        ax = getattr(self, 'ax', None)
+        return [a for a in (getattr(self, 'red_rect', None), getattr(self, 'spaxel_info_text', None),
+                            getattr(self, '_sky_ring', None))
+                if a is not None and a.axes is ax and a.get_animated()]
+
+    def _on_cube_draw(self, _event=None):
+        """After every full redraw: keep the picture without the hover artists
+        as the blit background, then draw them on top."""
+        if getattr(self.canvas.figure, '_hc_layout_pass', False):
+            return          # a measuring pass (fit_axes_to_figure), not a real draw
+        try:
+            self._cube_bg = self.canvas.copy_from_bbox(self.canvas.figure.bbox)
+        except Exception:
+            self._cube_bg = None
+        for a in self._cube_animated():
+            if a.get_visible():
+                a.axes.draw_artist(a)
+
+    def _cube_blit_overlays(self):
+        """Hover update: restore the saved background and draw only the spaxel
+        box and readout — cost independent of the cube and sky layers. Falls
+        back to a full redraw when there is no valid background yet."""
+        bg = getattr(self, '_cube_bg', None)
+        anim = self._cube_animated()
+        if bg is None or not anim:
+            self.canvas.draw_idle()
+            return
+        try:
+            self.canvas.restore_region(bg)
+            for a in anim:
+                if a.get_visible():
+                    a.axes.draw_artist(a)
+            self.canvas.blit(self.canvas.figure.bbox)
+        except Exception:
+            self.canvas.draw_idle()
+
+    def _layout_cube_figure(self):
+        """Fit the cube image + its inset colorbar (and their labels) to the canvas."""
+        ax = getattr(self, 'ax', None)
+        if ax is None or ax.figure is not self.canvas.figure or not ax.images:
+            return
+        fit_axes_to_figure(self.canvas.figure, [ax],
+                           lambda l, b, r, t: ax.set_position([l, b, r - l, t - b]))
+
+    def set_spaxel_mask_enabled(self, on):
+        """Switch the accepted spaxel mask on or off without discarding it.
+
+        `_spaxel_mask_saved` is what Mask Spaxels accepted; `_spaxel_mask` is the
+        mask in force (display + fit gate), None when off."""
+        saved = getattr(self, '_spaxel_mask_saved', None)
+        self._spaxel_mask = saved if (on and saved is not None) else None
+        self._sync_mask_hud()
+        if getattr(self, 'fits_data', None) is not None:
+            self.redraw_current_image()
+
+    def _sync_mask_hud(self):
+        """Mask button: enabled when a mask was accepted, checked when it is on."""
+        btn = getattr(self, 'mask_hud_btn', None)
+        if btn is None:
+            return
+        btn.blockSignals(True)
+        btn.setEnabled(getattr(self, '_spaxel_mask_saved', None) is not None)
+        btn.setChecked(getattr(self, '_spaxel_mask', None) is not None)
+        btn.blockSignals(False)
+
     def update_spaxel_overlay(self, x, y):
         """Update the RA/Dec/X/Y/N text overlay on the cube image and the
         status bar. Always called on mouse move."""
@@ -5634,7 +7154,7 @@ class ViewerWindow(QMainWindow):
                 f"Dec {dec_sexagesimal}\n"
                 f"X {x}   Y {y}   N {n}"
             )
-            self.canvas.draw_idle()
+            self._cube_blit_overlays()
         # Status bar
         if hasattr(self, '_sb_spaxel'):
             self._sb_spaxel.setText(f"Spaxel ({x}, {y})")
@@ -5704,17 +7224,29 @@ class ViewerWindow(QMainWindow):
         show_res = bool(getattr(self, '_show_residuals', True)) and self.resid_ax is not None
         if show_res:
             self.resid_ax.set_visible(True)
-            self.spectrum_ax.set_position([0.09, 0.29, 0.88, 0.67])
-            self.resid_ax.set_position([0.09, 0.11, 0.88, 0.16])
             self.spectrum_ax.tick_params(labelbottom=False)
             self.spectrum_ax.set_xlabel("")
             self.resid_ax.set_xlabel("Wavelength [Å]")
+
+            def place(l, b, r, t):
+                h = t - b
+                rh, gap = 0.19 * h, 0.025 * h     # residual strip under the spectrum
+                self.resid_ax.set_position([l, b, r - l, rh])
+                self.spectrum_ax.set_position([l, b + rh + gap, r - l, h - rh - gap])
+            axes = [self.spectrum_ax, self.resid_ax]
         else:
             if self.resid_ax is not None:
                 self.resid_ax.set_visible(False)
-            self.spectrum_ax.set_position([0.09, 0.12, 0.88, 0.84])
             self.spectrum_ax.tick_params(labelbottom=True)
             self.spectrum_ax.set_xlabel("Wavelength [Å]")
+
+            def place(l, b, r, t):
+                self.spectrum_ax.set_position([l, b, r - l, t - b])
+            axes = [self.spectrum_ax]
+        place(0.09, 0.11, 0.97, 0.96)          # until the canvas has a real size
+        # Margins in pixels, so the Flux / ΔF / Wavelength labels are never cut.
+        fit_axes_to_figure(self.spectrum_fig, axes, place)
+        self._spec_layout_ylim = tuple(self.spectrum_ax.get_ylim())
 
     def set_residuals_visible(self, on):
         """Show or hide the Data − Model residual strip beneath the 1D spectrum."""
@@ -5948,6 +7480,8 @@ class ViewerWindow(QMainWindow):
                 self.resid_line, = self.resid_ax.step([], [], lw=0.8, color='#38bdf8', where='mid', zorder=3)
                 self.resid_ax.set_ylabel("ΔF")
                 self._apply_spectrum_layout()
+                self.spectrum_canvas.mpl_connect('resize_event',
+                                                 lambda _e: self._apply_spectrum_layout())
 
                 # Mouse event connections
                 self.spectrum_canvas.mpl_connect('button_press_event', self.on_mouse_press)
@@ -6018,6 +7552,16 @@ class ViewerWindow(QMainWindow):
 
             padding = self.zoom_pad * (y_max - y_min)
             self.spectrum_ax.set_ylim(y_min - padding/2, y_max + padding)
+            # Tick labels change width with the flux scale (0.5 vs -0.00125).
+            # Re-fit the margins only when the scale class changes: measuring
+            # costs ~15 ms, too much for every hover.
+            _old = getattr(self, '_spec_layout_ylim', None)
+            _new = self.spectrum_ax.get_ylim()
+            if _old is not None and all(np.isfinite(_old)) and all(np.isfinite(_new)):
+                _sa = max(abs(_old[0]), abs(_old[1])) or 1.0
+                _sb = max(abs(_new[0]), abs(_new[1])) or 1.0
+                if (not 0.2 < _sb / _sa < 5.0) or ((_old[0] < 0) != (_new[0] < 0)):
+                    self._apply_spectrum_layout()
 
             self._update_residual_panel()
             self._refresh_spectrum_hud()
@@ -7359,6 +8903,15 @@ class ViewerWindow(QMainWindow):
         elif self.current_spaxel is not None:
             xy_key = (int(self.current_spaxel[0]), int(self.current_spaxel[1]))
         cache = None
+        if use_fit and xy_key is not None and rid is not None:
+            # The baseline the parallel cube fit actually subtracted, if it was
+            # kept: exact, and no pPXF on hover.
+            stored = STELLAR_BASELINES.get((xy_key[0], xy_key[1], rid))
+            if stored is not None and wavelengths is not None:
+                i0, base = stored
+                lam = np.asarray(wavelengths, float)[i0:i0 + len(base)]
+                return np.interp(np.asarray(x_vals, float), lam, base.astype(float),
+                                 left=0.0, right=0.0)
         if xy_key is not None and rid is not None:
             # Lazily (re)compute this spaxel/region's optimal template if a
             # parallel fit stored kinematics only.
@@ -7384,6 +8937,31 @@ class ViewerWindow(QMainWindow):
             print(f"stellar baseline eval failed: {e}")
             return np.zeros_like(x_vals)
         return np.nan_to_num(y)
+
+    def _schedule_stellar_overlay(self, x, y):
+        """Draw (x, y)'s fitted overlay after the cursor has rested there 250 ms.
+
+        Used when the overlay needs a pPXF re-fit to rebuild the stellar baseline:
+        sweeping across the cube restarts the timer, so only the spaxel the user
+        stops on pays for it."""
+        self._stellar_overlay_target = (x, y)
+        timer = getattr(self, '_stellar_overlay_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._run_stellar_overlay)
+            self._stellar_overlay_timer = timer
+        timer.start(250)
+
+    def _run_stellar_overlay(self):
+        target = getattr(self, '_stellar_overlay_target', None)
+        if target is None or self.current_spaxel != target or self.fit_params_window is None:
+            return   # the cursor moved on; that spaxel will schedule its own
+        x, y = target
+        if isinstance(df_cont, pd.DataFrame) and 'cont_type' in df_cont.columns:
+            for rid in df_cont.loc[df_cont['cont_type'] == 'stellar', 'region_ID']:
+                self._ensure_stellar_cache(x, y, int(np.int64(rid)))
+        self.update_buttons(x, y)
 
     def rebuild_plot(self,region_ID, from_file, show_init, show_fit, x, y):
         """used after deleting emission line, adding new line, or editing line"""
@@ -7452,8 +9030,16 @@ class ViewerWindow(QMainWindow):
             if _is_stellar:
                 # Stellar baseline from the cached optimal template; draw it even
                 # if no emission lines were fit for this spaxel.
-                has_cache = STELLAR_CACHE.get((int(x), int(y), int(region_ID))) is not None
+                _skey = (int(x), int(y), int(region_ID))
+                has_cache = (STELLAR_CACHE.get(_skey) is not None
+                             or STELLAR_BASELINES.get(_skey) is not None)
                 if not has_cache and len(region) == 0:
+                    return
+                if not has_cache and getattr(self, '_hover_active', False):
+                    # Nothing stored for this spaxel (e.g. a session saved before
+                    # baselines were kept): building it runs pPXF (~170 ms), so do
+                    # it only once the cursor rests here, not on every spaxel swept.
+                    self._schedule_stellar_overlay(int(x), int(y))
                     return
                 self.x1 = float(_model_reg.iloc[0]['x1'])
                 self.x2 = float(_model_reg.iloc[0]['x2'])
@@ -7552,37 +9138,14 @@ class ViewerWindow(QMainWindow):
         return None
 
                 
-    # Percentile clip levels shared by the cube and background stretch menus.
-    _STRETCH_PCT = {
-        'minmax': (0, 100),
-        '99.9%':  (0.05, 99.95),
-        '99.5%':  (0.25, 99.75),
-        '99%':    (0.5,  99.5),
-        '98%':    (1,    99),
-        '95%':    (2.5,  97.5),
-    }
+    # Percentile clip levels shared by the cube and sky-layer stretch menus.
+    _STRETCH_PCT = hcsky.STRETCH_PCT
 
     def _stretch_limits(self, data, name):
-        """Return (vmin, vmax) for a named stretch.
-
-        Supports the percentile clips in _STRETCH_PCT plus 'zscale' (the DS9 /
-        IRAF z-scale algorithm via astropy's ZScaleInterval). Falls back to the
-        99% clip for unknown names or if zscale fails.
-        """
-        finite = data[np.isfinite(data)]
-        if finite.size == 0:
-            return 0.0, 1.0
-        if name == 'zscale':
-            try:
-                from astropy.visualization import ZScaleInterval
-                vmin, vmax = ZScaleInterval().get_limits(finite)
-                if vmax > vmin:
-                    return float(vmin), float(vmax)
-            except Exception:
-                pass
-            name = '99%'
-        lo_pct, hi_pct = self._STRETCH_PCT.get(name, (0.5, 99.5))
-        return float(np.percentile(finite, lo_pct)), float(np.percentile(finite, hi_pct))
+        """Return (vmin, vmax) for a named stretch: a percentile clip from
+        _STRETCH_PCT or 'zscale' (DS9/IRAF). One definition, in HyperCube_Sky,
+        so the cube and every sky layer clip the same way."""
+        return hcsky.stretch_limits(data, name)
 
     def draw_image(self, data, cmap, scale, from_fits=False):
         """Generates and displays the white-light image in the left panel."""
@@ -7675,16 +9238,19 @@ class ViewerWindow(QMainWindow):
         # shape and should reset to the default fit.
         prev_xlim = prev_ylim = prev_shape = None
         if getattr(self, 'ax', None) is not None and self.ax.images:
-            _bkg = getattr(self, '_bkg_artist', None)
-            _cube_imgs = [im for im in self.ax.images if im is not _bkg]
-            if _cube_imgs:
+            _cube_prev = getattr(self, '_cube_artist', None)
+            if _cube_prev is not None and _cube_prev.axes is self.ax:
                 prev_xlim = self.ax.get_xlim()
                 prev_ylim = self.ax.get_ylim()
-                prev_shape = _cube_imgs[0].get_array().shape[:2]
+                prev_shape = _cube_prev.get_array().shape[:2]
 
         self.canvas.figure.clear()
         self.ax = self.canvas.figure.add_subplot(111)
         _im = self.ax.imshow(image, origin="lower", cmap=cmap, vmin=vmin, vmax=vmax)
+        # THE cube image. Everything that must act on the cube and not on a sky
+        # layer (brightness/contrast drag, opacity, viewport restore) uses this.
+        self._cube_artist = _im
+        self._sky_artists = []   # the axes were just cleared
         apply_mpl_qss_style(self.canvas.figure, self.ax, None)
         self.ax.grid(False)  # No grid on the cube image
 
@@ -7713,6 +9279,8 @@ class ViewerWindow(QMainWindow):
         if prev_xlim is not None and prev_shape == image.shape[:2]:
             self.ax.set_xlim(prev_xlim)
             self.ax.set_ylim(prev_ylim)
+        # Margins in pixels so the colorbar and its label stay on the canvas.
+        self._layout_cube_figure()
 
         # Selected-spaxel marker. The axes were just cleared, so this is a fresh
         # patch — it must be put back where the selection actually is, otherwise
@@ -7746,10 +9314,16 @@ class ViewerWindow(QMainWindow):
             fontsize=ui_fs(8), color='white',
             bbox=dict(boxstyle='round,pad=0.3', facecolor='black', alpha=0.5, edgecolor='none')
         )
-        # Restore background image overlay if one was loaded
-        if getattr(self, '_bkg_data', None) is not None:
-            self._bkg_artist = None  # force redraw since axes were cleared
-            self._draw_bkg_overlay()
+        # The hover box and readout are "animated": a full redraw leaves them
+        # out and _on_cube_draw saves everything else as a background, so a
+        # hover restores that and draws just these two (_cube_blit_overlays)
+        # instead of re-rendering the cube and every sky layer.
+        self.red_rect.set_animated(True)
+        self.spaxel_info_text.set_animated(True)
+        self._cube_bg = None
+        # Redraw the sky layers on the fresh axes (also sets the cube's alpha
+        # and stack position). Cheap when there are none.
+        self._render_sky_layers(redraw=False)
 
         # The S/N contour is a display preference, so it is restored here with
         # the other overlays rather than being lost to whatever caused this
@@ -8108,8 +9682,8 @@ class ViewerWindow(QMainWindow):
 
     def _show_white_light_image(self):
         """Return the cube viewer from any parameter/quality map to the white-light cube."""
-        if FITS_DATA is None:
-            return
+        if FITS_DATA is None or getattr(FITS_DATA, 'ndim', 0) != 3:
+            return   # no cube to collapse (a 1-D spectrum, or nothing loaded)
         self._map_refresher = None
         self._cbar_label = ''
         cmap = self.cube_cmap_combo.currentText() if hasattr(self, 'cube_cmap_combo') else 'gray'
@@ -8419,6 +9993,9 @@ class ViewerWindow(QMainWindow):
             view_menu, "Show Spectrum Residuals Strip",
             self.set_residuals_visible, checkable=True)
         self._act_show_residuals.setChecked(True)
+        self._act_snr_contour_view = _act(
+            view_menu, "Show S/N Gate Contour",
+            self.set_snr_contour_visible, checkable=True)
         view_menu.addSeparator()
 
         self._attach_cube_display_submenus(view_menu)
@@ -8438,6 +10015,7 @@ class ViewerWindow(QMainWindow):
             lambda _checked: self._cube_toggle_coords(), checkable=True)
 
         view_menu.addSeparator()
+        _act(view_menu, "Reset Panel Layout", self._reset_panel_layout)
         _act(view_menu, "Reset Cube View", self._cube_reset_view)
         _act(view_menu, "Reset Spectrum Zoom",
              lambda: self.reset_zoom() if getattr(self, 'spectrum_ax', None) is not None else None)
@@ -8455,6 +10033,9 @@ class ViewerWindow(QMainWindow):
             self._act_show_residuals.blockSignals(True)
             self._act_show_residuals.setChecked(bool(getattr(self, '_show_residuals', True)))
             self._act_show_residuals.blockSignals(False)
+            self._act_snr_contour_view.blockSignals(True)
+            self._act_snr_contour_view.setChecked(bool(getattr(self, '_show_snr_contour', False)))
+            self._act_snr_contour_view.blockSignals(False)
             is_cube = FITS_DATA is not None and not getattr(self, 'is_1d_spectrum', False)
             for _xa in self._xform_actions:
                 _xa.setEnabled(is_cube)
@@ -11939,6 +13520,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                     pass
             vw.clear_mask_preview()
             vw._spaxel_mask = mask_array
+            vw._spaxel_mask_saved = mask_array   # what the HUD Mask button toggles
+            vw._sync_mask_hud()
             vw.redraw_current_image()
             dlg.accept()
 
@@ -11946,6 +13529,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             global snr_value
             vw.clear_mask_preview()
             vw._spaxel_mask = None
+            vw._spaxel_mask_saved = None
+            vw._sync_mask_hud()
             # Drop the S/N gate too. Leaving snr_value set would keep the fit
             # silently gated by a threshold with nothing on screen to show it.
             snr_value = 0.0
@@ -14245,6 +15830,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
         rid = self._write_stellar_region(settings, res, fit_range, target_rid=target_rid)
         STELLAR_CACHE[(cx, cy, int(rid))] = res['cache']
+        STELLAR_BASELINES.pop((cx, cy, int(rid)), None)   # refit supersedes the stored one
         # Clear any previous model curves so a re-fit doesn't leave stale ones.
         for ln in vw.spectrum_ax.lines[:]:
             if ln.get_label() != '_child0':
@@ -14456,6 +16042,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         line centroids exactly as the parallel path does."""
         from PyQt5.QtWidgets import QApplication
         _stellar_preps = self._stellar_cube_prep()
+        STELLAR_BASELINES.clear()   # this path refills STELLAR_CACHE instead
         _stellar_rows, done = [], 0
         for k, (i, j) in enumerate(gated):
             if self._fit_cancelled:
@@ -14533,8 +16120,15 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             sequential=bool(getattr(self, '_sequential_fit', False)),
             max_nfev=512, stellar_specs=stellar_specs, stellar_mask=stellar_mask,
             progress_cb=_progress, is_cancelled=lambda: self._fit_cancelled,
-            seed_vel=seed_vel, prior_spec=prior_spec)
+            seed_vel=seed_vel, prior_spec=prior_spec, keep_stellar_baselines=True)
         fit_results.extend(line_rows)
+        # This fit's subtracted stellar baselines: the hover overlay draws these
+        # instead of re-running pPXF per spaxel. Kept out of df_stellar.
+        STELLAR_BASELINES.clear()
+        for _s in _stellar_rows:
+            _b = _s.pop(HyperCube_fit.STELLAR_BASELINE_KEY, None)
+            if _b is not None:
+                STELLAR_BASELINES[(int(_s['spaxel_x']), int(_s['spaxel_y']), int(_s['region_ID']))] = _b
         return _stellar_rows
 
     def _velocity_seeds(self, gated, params, z, status_label):
@@ -14611,6 +16205,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         except Exception:
             return None
         STELLAR_CACHE[(i, j, int(prep['rid']))] = res['cache']
+        STELLAR_BASELINES.pop((i, j, int(prep['rid'])), None)
         try:
             ra, dec = vw.pixel_to_ra_dec(i, j)
         except Exception:
@@ -17363,6 +18958,7 @@ def main():
         # Create main window
         print("Creating main window...")
         viewer = ViewerWindow()
+        install_error_handler(viewer)
         
         # Set up transition
         def show_main_window():
