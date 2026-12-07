@@ -10,6 +10,108 @@ output formats, and every such change is called out under **Output format** belo
 
 ---
 
+## [v0.6.0] — 2026-12-07
+
+Sky Layers (multi-layer survey, archive and catalog imaging behind the cube), a
+reorganised window with a full menu bar, faster fitting and hovering, Neighbour Average,
+and two fixes that change fit results: measured KCWI resolving power and the [O II]
+density doublet in Smart Constraints.
+
+### Added — Sky Layers
+
+`HyperCube_Sky.py`, `HyperCube_SkyArchives.py` and `HyperCube_SkyCatalogs.py` (all
+Qt-free), the Sky Layers window (*Cube → Background Image & WCS Alignment…*), and
+`sky_probe.py`, which re-runs the service probe. Design and measurements:
+`HyperCube_Sky_SPEC.md`.
+
+- **Any number of layers**, each with visibility, opacity, colormap / scale / stretch /
+  brightness / contrast and a place in the stack; the cube is a layer too. Drag ⠿ or
+  use ▲ ▼ to reorder. Layers follow the view's rotate / flip.
+- **Surveys:** every HiPS image survey covering the field (CDS MocServer, the list Aladin
+  shows), grouped by regime or as a sortable list. Colour surveys stay in colour.
+- **Archives:** MAST (HST, JWST, …), ESO, IRSA, Chandra and HEASARC searched together.
+  Large HST images are read in part over HTTP byte ranges, so only the rows covering the
+  field are downloaded; MUSE gives its white-light image rather than the cube. A file
+  that can only be had whole and is larger than 200 MB is refused with its size, never
+  downloaded silently. **Local FITS…** adds an image (a cube as white light) from disk.
+- **Resolution:** *Native* fetches at the image's own pixel scale, up to 8× finer than the
+  cube and 3000 px a side; *Cube grid* reproduces the old behaviour.
+- **Catalogs:** 12 common catalogs plus every current VizieR table covering the field.
+  Each common catalog has an ordered list of providers (e.g. the VizieR mirror at
+  Harvard before CDS), and "nothing in this field" is reported separately from "no
+  service answered". Markers always draw above images. Hover for a summary, click for
+  the full row; a table view exports CSV.
+- **Two registration shifts.** *All layers* corrects the cube's WCS and is what
+  *Write to cube WCS* and *Export alignment* use. *Only the selected layer* corrects an
+  image whose own astrometry is off and is never written to the cube. At Mrk 273 both
+  an HST survey layer and an archival ACS/F814W image sit ~1.3″ from Gaia-tied
+  Pan-STARRS positions, while Pan-STARRS images agree to ~0.2″.
+- Fetched data are cached in `~/.hypercube/sky_cache` (or `$HYPERCUBE_SKY_CACHE`);
+  network work runs off the GUI thread.
+
+### Added — interface
+
+- A menu bar in workflow order — **File, Cube, Model, Fit, Maps, View, Help** — holding
+  every action, so cube tools are reachable before the Fit Parameters panel is opened.
+- Cube view: **Map** switcher (white light, quality maps, per-line amplitude / centroid /
+  velocity / σ, stellar V / σ), − / + zoom, a Mask toggle, Hover / Lock.
+- Spectrum view: drawing-tool pills showing their keys (D:Lin, S:Spline, P:Poly, G:Line,
+  C:Chan) and **±Res** for the residual strip. *View → Show S/N Gate Contour*.
+- New dark theme. Colorbars and axis labels are re-fitted on every resize instead of
+  being cut off. *Help → Keyboard & Mouse Shortcuts*.
+- A panel dragged fully shut leaves a wide grab bar; *View → Reset Panel Layout*.
+- **Neighbour Average** (*Fit* menu, `HyperCube_NeighborAverage.py`): each spaxel's
+  velocity (and centroid), σ and optionally amplitude become an S/N²-weighted average
+  with its 8 neighbours, weight `k` on the neighbours (default 0.1). Applied in place,
+  originals kept in `<col>_ordinary`; *Revert* is exact.
+- An uncaught error in a click or menu action no longer aborts the program: it is shown
+  once per distinct error, with a *Save Session…* button, and printed in the terminal.
+
+### Changed — speed
+
+- `HyperCube_FastExpr`: lmfit constraint expressions run as compiled bytecode instead of
+  asteval's tree walk, with bit-identical values; anything outside plain arithmetic falls
+  back to asteval. `HYPERCUBE_ASTEVAL=1` turns it off. UGC 5101 RH2, two components,
+  3114 spaxels, 9 workers: 55.9 s → 45.7 s.
+- `HyperCube_fit.default_workers()` (all logical CPUs but one) is the default for both
+  the GUI *Cores* control and `--cores`. Performance cores only was measured slower.
+- Hover after a fit: a cube fit keeps each spaxel's stellar baseline, so the first visit
+  to a spaxel no longer refits pPXF (191 → 28 ms), and the spaxel box and readout are
+  blitted rather than redrawing every layer.
+
+### Fixed
+
+- **⚠️ KCWI resolving power.** `HyperCube_LSF.KCWI_FWHM_LARGE` now holds Gaussian FWHM
+  measured from unresolved sky lines in the coadds: **RH2 1.27 Å, RH1 1.04 Å, BH3
+  0.84 Å** (BH1/BH2 keep the header value; others nominal and labelled unconfirmed).
+  The DRP's `SPECRES` is 2.7–3.3× broader than those sky lines and no longer overrides a
+  measured grating. Affects pPXF template broadening and template LSF expansion for KCWI.
+- **⚠️ [O II] density doublet in Smart Constraints** constrained 3726/3729 instead of
+  3729/3726: *fix* mode imposed 3729/3726 = 0.67 (nₑ ≈ 1700 cm⁻³) instead of 1.5, and
+  *float* mode forbade nₑ ≳ 1700 cm⁻³. [S II] unchanged. Re-run affected [O II] fits.
+- Opening a 2-D FITS file after a session crashed the program; such files are now refused
+  before any state changes.
+
+### Experimental (needs components not in this repository)
+
+- **CiK prior** (`HyperCube_prior.py`, *Fit* menu and `--cik-prior` / `--cik-lambda` in
+  the batch): a learned context prior. Needs torch, zuko and a model bundle; without
+  them the control is greyed out. Outputs made with it carry a `_cik` stem and `cik_*`
+  columns.
+- **Open in AGNPipe** (`HyperCube_AGNPipe.py`): writes the fit CSV and an agnpipe config
+  beside the cube and launches agnpipe, which must be installed separately.
+
+### Output format
+
+- Sessions gain `sky_layers` (layer pixel data and catalog tables are embedded, so
+  sessions grow by a few MB per image layer) and `stellar_baselines`. Sessions from
+  v0.5.x still load, their single background becoming one layer.
+- Fit CSVs are unchanged unless Neighbour Average (`<col>_ordinary`, `nbavg_*`) or the
+  CiK prior (`cik_*`) was used.
+- The test suites are no longer tracked in the repository.
+
+---
+
 ## [v0.5.1] — 2026-10-08
 
 Per-spaxel velocity seeds for cube fits, writing a self-sky correction into the cube
