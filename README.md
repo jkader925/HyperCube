@@ -8,7 +8,7 @@
 
 HyperCube is a python-based spectral fitting tool designed to make integral field spectroscopic (IFS), or hyperspectral data analysis more interactive and intuitive, while preserving automation and repeatability. The tool combines a user-friendly [PyQT5](https://github.com/PyQt5) GUI with the robust and flexible fitting capabilities of [lmfit](https://github.com/lmfit/lmfit-py), and is particularly well-suited for interactive and batch process spectral modeling of 3D spectral data.
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23247288.svg)](https://doi.org/10.5281/zenodo.23247288) — to cite HyperCube, see [Acknowledging HyperCube](#acknowledging-hypercube).
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23247288.svg)](https://zenodo.org/records/24950522) — to cite HyperCube, see [Acknowledging HyperCube](#acknowledging-hypercube).
 
 Development of HyperCube was funded in part by NSF Grant AST-2536603.
 
