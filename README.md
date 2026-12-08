@@ -10,7 +10,7 @@ HyperCube is a python-based spectral fitting tool designed to make integral fiel
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24950522.svg)](https://doi.org/10.5281/zenodo.24950522) — to cite HyperCube, see [Acknowledging HyperCube](#acknowledging-hypercube).
 
-Development of HyperCube was funded in part by NSF Grant AST-2536603.
+Development of HyperCube was funded in part by NSF Grant AST-2536603 "MAUNA: Multiphase Analysis of (U)LIRG Nuclear Activity".
 
 
 ---
