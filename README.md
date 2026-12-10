@@ -8,34 +8,28 @@
 
 HyperCube is a python-based spectral fitting tool designed to make integral field spectroscopic (IFS), or hyperspectral data analysis more interactive and intuitive, while preserving automation and repeatability. The tool combines a user-friendly [PyQT5](https://github.com/PyQt5) GUI with the robust and flexible fitting capabilities of [lmfit](https://github.com/lmfit/lmfit-py), and is particularly well-suited for interactive and batch process spectral modeling of 3D spectral data.
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24950522.svg)](https://doi.org/10.5281/zenodo.24950522) — to cite HyperCube, see [Acknowledging HyperCube](#acknowledging-hypercube).
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23247288.svg)](https://doi.org/10.5281/zenodo.23247288) — to cite HyperCube, see [Acknowledging HyperCube](#acknowledging-hypercube).
 
 Development of HyperCube was funded in part by NSF Grant AST-2536603: "MAUNA: Multiphase Analysis of (U)LIRG Nuclear Activity".
 
 
 ---
 
-## What's New in v0.6.0
+## What's New in v0.7.0
 
-- **Sky Layers: images and catalogs behind the cube.** The single background image is now a stack of any number of layers, each with its own opacity, display settings and place in the stack (the cube is a layer too). Add any all-sky survey covering your target (the list Aladin shows, from γ-rays to radio), individual observations from **MAST (HST, JWST, …), ESO, IRSA, Chandra and HEASARC**, a FITS image from disk, or **catalog sources** from SIMBAD, NED, Gaia, Pan-STARRS, SDSS, 2MASS, AllWISE, GALEX, Chandra, XMM, FIRST, NVSS or any VizieR table. Images are fetched at their own resolution (up to 8× finer than the cube), stay registered when you rotate or flip the view, and are saved inside the session. Hover a catalog marker for a summary, click it for the full entry. A per-layer shift corrects an image whose own astrometry is off, separately from the shift that corrects the cube's WCS. See [Sky Layers: imaging and catalogs](#sky-layers-imaging-and-catalogs).
-- **A new logo and app icon:** a hypercube with one spaxel's spectrum drawn out of it.
-- **A reorganised window.** Every action is now in a menu bar laid out in workflow order (**File, Cube, Model, Fit, Maps, View, Help**), so cube tools such as Self-Sky, Measurement Errors and Mask Spaxels are reachable before the Fit Parameters panel is opened. The cube view has a **Map** switcher (white light, quality maps, each line's amplitude / centroid / velocity / σ, stellar V and σ), zoom buttons, a Mask toggle and the Hover/Lock switch. The spectrum view shows the drawing tools with their keys (**D:Lin, S:Spline, P:Poly, G:Line, C:Chan**) and a **±Res** toggle for the residual strip. New dark theme; colorbars and axis labels no longer get cut off when the window is resized; *Help → Keyboard & Mouse Shortcuts* lists every key. A panel dragged shut leaves a grab bar, and *View → Reset Panel Layout* brings it back.
-- **Faster fitting and hovering.** Constraint expressions (K-group ties, doublet ratios) run as compiled code instead of being re-interpreted for every evaluation, with bit-identical values: 1.22× faster on a two-component Hα+[N II]+[S II] cube. Hovering over a fitted cube no longer refits the stellar continuum on each spaxel's first visit, and redraws only what changed. The default number of worker processes is all CPUs but one, in both the GUI and the batch.
-- **Neighbour Average** (*Fit* menu) replaces each spaxel's fitted velocity, σ and optionally amplitude by an S/N²-weighted average with its eight neighbours. The originals are kept, *Revert* is exact, and the dialog warns that it correlates errors between neighbours and blurs structure.
-- **HyperCube keeps running after an unexpected error** in a click or menu action, shows what went wrong, and offers to save the session. A 2-D FITS file is refused when opened as a cube, instead of crashing after a session was loaded.
+- **Support Astronomer (experimental): an AI agent that sees and drives HyperCube.** *Support → Support Astronomer (experimental)…* starts Claude Code or Codex (whichever you have installed) in a terminal tab inside HyperCube, already connected. Ask it in plain language to look at spectra, build a model, set bounds and constraints, fit a spaxel or the cube, run Rectify, mask spaxels, subtract self-sky, fit stellar continua, or add survey images and catalogs. You watch it work: a banner says what it is doing, a cyan box marks the spaxel it is looking at, **Pause** stops it, and the **Agent Log** lets you undo any action. It never writes into your FITS files, and it asks before anything slow or that writes files. See [Support Astronomer (experimental)](#support-astronomer-experimental).
+- **Infrared cubes in their own units.** The spectral axis stays in the cube's unit: µm for JWST and Spitzer IRS, Å for optical IFUs, in every label and in the CSV column names (`_um`). Spitzer IRS cubes from CUBISM / SIMLA now load (their table-based wavelength axis is read, and the raw-frame distortion cards a cube WCS rejects are removed). The line library gains the H I Paschen, Brackett, Pfund and Humphreys series and H₂ lines.
+- **Workbench:** Sky Layers, Mask Spaxels, Self-Sky, catalogs and the Support tab dock as tabs beside Fit Parameters; drag a tab off to float it.
+- **Target coordinates from the header:** the source dialogs pre-fill RA/Dec from the best header keywords (amber when unsure) and can look the target up in NED by position.
+- **Smoother interface.** Stepping a channel map with a sky layer loaded is ~3.5× faster; fit progress shows along the bottom of the window; the fit-map button whose map is displayed stays highlighted; line names are wider, with quick tooltips.
 
-⚠️ **Two changes alter fit results:**
+⚠️ **One fix alters fit results:** velocity ties to bracketed line names (`vel == vel_[[N II]_6548]`) were silently ignored since June 2026, so K-groups, Smart Constraints velocity windows and hand-written velocity ties involving [N II], [S II], [O III], … fitted those velocities independently. σ and flux ties were unaffected. **Re-run fits that rely on velocity ties to forbidden lines.**
 
-- **KCWI resolving power now comes from measured sky-line widths, not the header.** The DRP's `SPECRES` (R ≈ 2025 for RH2) is 2.7–3.3× broader than any sky line in the same cubes, and nothing in a spectrum can be narrower than the instrument. Measured Gaussian FWHM: **RH2 1.27 Å, RH1 1.04 Å, BH3 0.84 Å** (BH1/BH2 keep the header value). This changes the template broadening in pPXF fits and the instrumental σ that templates add, for KCWI cubes.
-- **[O II] density doublet in Smart Constraints constrained the wrong ratio.** *Fix* mode pinned 3729/3726 at 0.67 (nₑ ≈ 1700 cm⁻³) instead of the low-density 1.5, and *float* mode could not reach densities above ~1700 cm⁻³. [S II] was unaffected. **Re-run [O II] fits made with Smart Constraints.**
+### Also in v0.6.0
 
-*Experimental, not yet usable from this repository:* the **CiK prior**, a learned spatial prior (*Fit → CiK Context Prior*, also a checkbox in the Fit Parameters panel). It works only when PyTorch, `zuko` and a CiK model bundle are installed; the bundles are not released yet, so on a standard install these controls are greyed out.
+**Sky Layers** (survey, archive and catalog imaging behind the cube), a reorganised window with a full menu bar, faster fitting and hovering, and **Neighbour Average**. Two v0.6.0 fixes changed fit results: KCWI resolving power from measured sky-line widths, and the [O II] density doublet in Smart Constraints (re-run [O II] fits made with Smart Constraints).
 
-### Also in v0.5.1
-
-Velocity-seeded cube fits (**V-seed**, `--seed-velocity`); self-sky **Write to FITS / Restore original FITS**; **Export alignment** without touching the cube; a faster Mask Spaxels dialog.
-
-Templates, sessions and fit products from v0.4 onward still load. A session saved by v0.6.0 keeps its sky layers only in v0.6.0 or later.
+Templates, sessions and fit products from v0.4 onward still load. A session saved by v0.6.0 or later keeps its sky layers only in v0.6.0 or later.
 
 The full history is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -52,6 +46,7 @@ The full history is in [CHANGELOG.md](CHANGELOG.md).
    - [Per-Spaxel Fit Correction](#per-spaxel-fit-correction)
    - [Saving and Restoring Sessions](#saving-and-restoring-sessions)
    - [Sky Layers: imaging and catalogs](#sky-layers-imaging-and-catalogs)
+   - [Support Astronomer (experimental)](#support-astronomer-experimental)
    - [Relational Constraints](#relational-constraints)
 4. [Fitting Techniques](#fitting-techniques)
    - [Relational constraints & kinematic groups](#relational-constraints--kinematic-groups)
@@ -285,6 +280,19 @@ The entire tool state — cube, model, fits, per-spaxel edits, stellar results, 
 
 - **All layers** — the *cube's* coordinates are off. This is the shift **Write to cube WCS** and **Export alignment** use.
 - **Only the selected layer** — that *image's* coordinates are off. It is never written to the cube. Archival HST images can be off by an arcsecond or so (1.3″ at Mrk 273): check one against Gaia or Pan-STARRS sources before registering a cube to it.
+
+### Support Astronomer (experimental)
+
+The Support Astronomer connects an AI agent command-line tool — [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) or [Codex](https://github.com/openai/codex), installed and signed in separately — to this HyperCube window over the [Model Context Protocol](https://modelcontextprotocol.io). The agent sees what you see (cube, spectra, fits, maps) and uses the same tools you do.
+
+- **Starting it:** *Support → Support Astronomer (experimental)…* opens a **Support** tab. Choose your agent; it starts in a terminal inside HyperCube, already connected. Type requests in plain language, e.g. *"fit Hα + [N II] in the brightest spaxel, then the cube at S/N > 5"*. Clicking anywhere outside the terminal gives the keyboard back to HyperCube.
+- **Your own terminal instead:** *Support → Agent Server…* starts the server and shows how to connect an agent running elsewhere. The server listens only on this computer and requires a per-session token.
+- **Watching:** a banner along the bottom says what the agent is doing; a cyan box marks the spaxel it is inspecting; model edits flash the Fit tab. **Pause** stops it between actions, and the watch speed slows it down to follow.
+- **Undo:** *Support → Agent Log* lists every action. **Undo** reverts one action completely; **Export** saves the log, **Replay** repeats it.
+- **Limits:** agents never write into FITS files (Self-Sky *Write to FITS* stays a manual step) and cannot use the archive browser. Anything slow or that writes files asks you first in a dialog.
+- **Requirements:** `pyqtwebengine` for the terminal tab (in `hypercube.yml`) and macOS or Linux; on Windows, connect an agent from your own terminal through *Agent Server…*. Agents use your own Claude or OpenAI account.
+
+This feature is **experimental**: the tools and the guide the agent receives (`AGENT_GUIDE.md`) will change, and agents make mistakes — check what they fit before relying on it.
 
 ### Relational Constraints
 
@@ -578,10 +586,10 @@ Cite the version-specific DOI of the release that produced your results:
     title = "{HyperCube}",
      year = 2026,
     month = dec,
-  version = {v0.6.0},
+  version = {v0.7.0},
 publisher = {Zenodo},
-      doi = {10.5281/zenodo.24950522},
-      url = {https://doi.org/10.5281/zenodo.24950522}
+      doi = {10.5281/zenodo.23247288},
+      url = {https://doi.org/10.5281/zenodo.23247288}
 }
 ```
 

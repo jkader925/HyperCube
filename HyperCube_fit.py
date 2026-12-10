@@ -103,7 +103,7 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
              n_workers, err_cube=None, sigma_label=None, sequential=False,
              max_nfev=512, stellar_specs=(), stellar_mask=None,
              progress_cb=None, is_cancelled=None, seed_vel=None, prior_spec=None,
-             keep_stellar_baselines=False):
+             keep_stellar_baselines=False, contaminant=None):
     """Fit `gated` spaxels across a process pool. Returns `(line_rows, stellar_rows)`.
 
     Lifted out of `FitParamsWindow._fit_cube_parallel`; the only things that
@@ -124,6 +124,10 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
     `prior_spec` (HyperCube_prior.Bundle.prior_spec) turns the CiK prior on:
     workers load the bundle once in `_worker_init` and bind each spaxel's
     precomputed context. None leaves every task exactly as before.
+
+    `contaminant` (1-D, same length as `wavelengths`) is a field-wide additive
+    spectrum fitted in every spaxel with its own free amplitude
+    (ContaminantModel). None leaves every task exactly as before.
 
     `keep_stellar_baselines=True` leaves each stellar row's subtracted baseline
     under STELLAR_BASELINE_KEY (the GUI draws it on hover instead of re-running
@@ -154,7 +158,7 @@ def run_pool(cube, wavelengths, params, df, df_cont, z, R, gated, radec,
             df=df, df_cont=df_cont, z=z, R=R,
             sequential=bool(sequential), max_nfev=int(max_nfev),
             stellar_specs=list(stellar_specs), stellar_mask=stellar_mask,
-            prior_spec=prior_spec, **err_ctx)
+            prior_spec=prior_spec, contaminant=contaminant, **err_ctx)
 
         ras, decs = radec
         tasks = [(int(gated[k][0]), int(gated[k][1]), float(ras[k]), float(decs[k]))
@@ -344,16 +348,39 @@ def build_model(n_regions, n_lines):
     return Model(maker.model_function)
 
 
-class CikPriorModel(Model):
+class ContaminantModel(Model):
+    """`model` plus a free multiple of a fixed additive contaminant spectrum.
+
+    The data are explained as M(θ) + a·T, with T a field-wide contaminant (e.g. a
+    sky under-subtraction residual: same observed wavelength in every spaxel) and
+    a = params['contam_amp']. `eval` / `best_fit` stay the PHYSICAL model M(θ),
+    so line rows, maps and the CiK prior see only the astrophysical part; the
+    contaminant is absorbed by its own parameter instead of by a line.
+    """
+
+    def __init__(self, base, template=None):
+        super().__init__(base.func)
+        self.contam_template = (template if template is not None
+                                else getattr(base, 'contam_template', None))
+
+    def _residual(self, params, data, weights, **kwargs):
+        T = self.contam_template
+        if T is not None:
+            data = data - params['contam_amp'].value * T
+        return super()._residual(params, data, weights, **kwargs)
+
+
+class CikPriorModel(ContaminantModel):
     """`model` with the CiK prior's pseudo-residual appended (CiK_Spec §4.1).
 
     Same function, same parameters, same `eval`/`best_fit`; only the residual
     the optimizer minimizes gains one element, sqrt(2λ·max(0, lnp_max − ln p)).
-    Holds no torch state itself: `prior` does the scoring.
+    Holds no torch state itself: `prior` does the scoring. A contaminant template
+    carried by `base` (ContaminantModel) is kept; the prior scores M(θ) only.
     """
 
     def __init__(self, base, prior):
-        super().__init__(base.func)
+        super().__init__(base)
         self.cik_prior = prior
 
     def _residual(self, params, data, weights, **kwargs):
@@ -665,7 +692,7 @@ def spaxel_noise(spectrum, wavelengths, params, df, df_cont, sigma_in=None,
 # ── the per-spaxel full-model fit ────────────────────────────────────────────
 def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model,
                    df, df_cont, z, max_nfev, sequential, spaxel_xy, ra, dec,
-                   stellar_kin, sigma_in=None, sigma_label=None, prior=None):
+                   stellar_kin, sigma_in=None, sigma_label=None, prior=None, contaminant=None):
     """Fit the full spectral model (continuum of any type per region + a Gaussian
     per line) to ONE spaxel and return a list of per-line result-row dicts (or a
     single error row). Mirrors the body of HyperCube.fit_spaxel exactly, but with
@@ -682,6 +709,10 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
     prior             : optional CiK learned prior bound to this spaxel
                         (HyperCube_prior.SpaxelPrior). None — or not ready, or
                         λ = 0 — leaves every code path exactly as before.
+    contaminant       : optional fixed additive spectrum T (same units and length
+                        as `spectrum`), fitted with a free amplitude `contam_amp`
+                        (ContaminantModel). None leaves every code path exactly
+                        as before.
 
     The fit is weighted by 1/σ inside the fit windows and zero-weighted outside
     them, so the reported `*_std` are propagated measurement errors rather than
@@ -740,6 +771,12 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
             if param.max is not None and np.isfinite(param.max):
                 param.max = param.max / flux_scale
 
+    contam_T = None
+    if contaminant is not None:
+        contam_T = np.nan_to_num(np.asarray(contaminant, dtype=float)) / flux_scale
+        params_scaled.add('contam_amp', value=1.0, min=-3.0, max=3.0)
+        model = ContaminantModel(model, contam_T)
+
     c = C_KMS
 
     # Measurement errors → fit weights. Weights are in the SCALED flux units the
@@ -790,17 +827,20 @@ def fit_one_spaxel(spectrum, stellar_baseline, wavelengths, params_to_use, model
             if _dof > 0 and np.isfinite(_chisq):
                 rchisq_w = float(_chisq) / _dof
         cik_fields = {}
+        if contam_T is not None:
+            cik_fields['contam_amp'] = float(result.params['contam_amp'].value)
+            cik_fields['contam_amp_std'] = _safe_float(result.params['contam_amp'].stderr)
         if prior is not None and getattr(prior, 'skip_reason', None):
             # Outside the prior's support: the ordinary fit, labelled so maps show it.
-            cik_fields = {'cik_applied': False, 'cik_skip': str(prior.skip_reason),
+            cik_fields.update({'cik_applied': False, 'cik_skip': str(prior.skip_reason),
                           'cik_lambda': 0.0, 'cik_version': str(prior.version),
-                          'cik_ood': bool(prior.ood), 'cik_m2': float(getattr(prior, 'm2', np.nan))}
+                          'cik_ood': bool(prior.ood), 'cik_m2': float(getattr(prior, 'm2', np.nan))})
         if isinstance(result.model, CikPriorModel):
             _lp = prior.logp(result.best_fit)
-            cik_fields = {'cik_applied': True, 'cik_logp': _lp, 'cik_lambda': float(prior.lam),
+            cik_fields.update({'cik_applied': True, 'cik_logp': _lp, 'cik_lambda': float(prior.lam),
                           'cik_lambda_requested': float(getattr(prior, 'lam_requested', prior.lam)),
                           'cik_version': str(prior.version), 'cik_ood': bool(prior.ood),
-                          'cik_m2': float(getattr(prior, 'm2', np.nan))}
+                          'cik_m2': float(getattr(prior, 'm2', np.nan))})
             if off_result is not None and weights_scaled is not None:
                 # How much the prior's answer costs the DATA, vs the ordinary fit.
                 cik_fields['cik_dchi2'] = float(_chisq - off_result.chisqr)
@@ -1037,7 +1077,7 @@ def _worker_init(ctx):
     _W.update(shm=shm, cube=cube, params=params, model=model, df=ctx['df'],
               df_cont=ctx['df_cont'], wavelengths=ctx['wavelengths'], z=ctx['z'],
               R=ctx['R'], sequential=ctx['sequential'], max_nfev=ctx['max_nfev'],
-              preps=preps, err_shm=err_shm, err_cube=err_cube,
+              preps=preps, err_shm=err_shm, err_cube=err_cube, contaminant=ctx.get('contaminant'),
               sigma_label=ctx.get('sigma_label'), prior_spec=prior_spec)
 
 
@@ -1082,5 +1122,6 @@ def _worker_fit_one(task):
     line_rows = fit_one_spaxel(
         flux, stellar_baseline, wl, params, _W['model'], _W['df'],
         _W['df_cont'], _W['z'], _W['max_nfev'], _W['sequential'], (i, j),
-        ra, dec, stellar_kin, sigma_in, _W.get('sigma_label'), prior=prior)
+        ra, dec, stellar_kin, sigma_in, _W.get('sigma_label'), prior=prior,
+        contaminant=_W.get('contaminant'))
     return line_rows, stellar_rows

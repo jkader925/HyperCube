@@ -293,6 +293,28 @@ MIRI_MRS_R = {
     ('4', 'SHORT'): 1695, ('4', 'MEDIUM'): 1725, ('4', 'LONG'): 1480,
 }
 
+# Spitzer IRS (Houck et al. 2004; IRS Instrument Handbook). The low-resolution
+# modules give R ≈ 60–127, rising roughly linearly with λ across each order;
+# the high-resolution modules (SH, LH) give R ≈ 600. Order ranges in µm.
+# Nominal values — the LSF of a given cube is not measured here.
+SPITZER_IRS_ORDERS = {'SL2': (5.2, 7.7), 'SL3': (7.3, 8.7), 'SL1': (7.4, 14.5),
+                      'LL2': (14.0, 21.3), 'LL3': (19.4, 21.7), 'LL1': (19.5, 38.0)}
+SPITZER_IRS_HIRES_R = 600
+
+
+def spitzer_irs_R(aperture, lam_um=None):
+    """Nominal IRS resolving power for an APERNAME ('LL2', 'SH', …), or None."""
+    a = str(aperture or '').strip().upper()
+    if a.startswith(('SH', 'LH')):
+        return SPITZER_IRS_HIRES_R
+    rng = SPITZER_IRS_ORDERS.get(a[:3])
+    if rng is None:
+        return None
+    lo, hi = rng
+    lam = (lo + hi) / 2 if lam_um is None else min(max(float(lam_um), lo), hi)
+    return 60.0 + 67.0 * (lam - lo) / (hi - lo)
+
+
 # NIRSpec IFU, by disperser class.
 NIRSPEC_R = {'PRISM': 100, 'G140M': 1000, 'G235M': 1000, 'G395M': 1000,
              'G140H': 2700, 'G235H': 2700, 'G395H': 2700}

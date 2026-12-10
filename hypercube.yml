@@ -39,6 +39,7 @@ dependencies:
       - pyqt5
       - pyqt5-qt5
       - pyqt5-sip
+      - pyqtwebengine      # Support Astronomer terminal only (optional)
       - python-dateutil==2.9.0.post0
       - pytz==2025.2
       - pyvo==1.8.1

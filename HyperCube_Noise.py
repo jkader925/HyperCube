@@ -162,6 +162,7 @@ _SIDECAR_RULES = (
     (None, '_sigma', KIND_SIGMA),
     (None, '_noise', KIND_SIGMA),
     (None, '_ivar', KIND_IVAR),
+    (None, '_unc', KIND_SIGMA),              # Spitzer IRS CUBISM / SIMLA
 )
 
 

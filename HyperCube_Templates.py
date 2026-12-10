@@ -775,6 +775,108 @@ def resolve_redshift(name, timeout=10):
 
 # ── Cube-side helpers (astropy only) ─────────────────────────────────────────
 
+def is_tab_spectral(header, axis=3):
+    """True when the spectral axis is a FITS -TAB lookup table (Greisen+2006)."""
+    return str(header.get(f'CTYPE{axis}', '')).strip().upper().endswith('-TAB')
+
+
+def tab_spectral_axis(header, hdul, axis=3, tol_pix=1e-3):
+    """Resolve a -TAB spectral axis into an explicit array and a plain header.
+
+    Spitzer IRS cubes from CUBISM / SIMLA store their wavelengths in a binary
+    table (`CTYPE3 = 'WAVE-TAB'`, `PS3_0` = extension, `PS3_1` = column), which
+    nothing that reads CRVAL3/CDELT3 understands — they would see channel
+    indices 1…N. Returns `(header, wl, linear)`: `wl` is the tabulated axis in
+    the header's own CUNIT; `header` is a copy with the -TAB cards replaced by
+    an ordinary linear WAVE axis (exact when `linear`, i.e. the table deviates
+    from a straight line by < `tol_pix` of a channel; otherwise a best-fit
+    approximation, and callers must use `wl`, not the header).
+    """
+    a = axis
+    n = int(header[f'NAXIS{a}'])
+    extname = str(header.get(f'PS{a}_0', '')).strip()
+    colname = str(header.get(f'PS{a}_1', '')).strip()
+    if not extname or not colname:
+        raise ValueError(f'-TAB axis without PS{a}_0/PS{a}_1 (table extension/column)')
+    if str(header.get(f'PS{a}_2', '')).strip():
+        raise ValueError(f'-TAB axis with an index vector (PS{a}_2) is not supported')
+    table = np.asarray(hdul[extname].data[colname][0], dtype=float).ravel()
+    # Intermediate world coordinate = table index (1-based), Paper III eq. 2.
+    p = np.arange(1, n + 1, dtype=float)
+    step = header.get(f'CD{a}_{a}')
+    if step is None:
+        step = header.get(f'PC{a}_{a}', 1.0) * header.get(f'CDELT{a}', 1.0)
+    psi = header.get(f'CRVAL{a}', 1.0) + step * (p - header.get(f'CRPIX{a}', 1.0))
+    wl = np.interp(psi, np.arange(1, table.size + 1, dtype=float), table)
+
+    i = np.arange(n, dtype=float)
+    coef = np.polyfit(i, wl, 1)
+    dev = np.abs(wl - np.polyval(coef, i)).max() / abs(coef[0]) if n > 1 else 0.0
+    linear = bool(dev < tol_pix)
+
+    out = header.copy()
+    for k in (f'PS{a}_0', f'PS{a}_1', f'PS{a}_2', f'CD{a}_{a}', f'PC{a}_{a}'):
+        if k in out:
+            del out[k]
+    out[f'CTYPE{a}'] = 'WAVE'
+    out[f'CRPIX{a}'] = 1.0
+    out[f'CRVAL{a}'] = float(coef[1])
+    out[f'CDELT{a}'] = float(coef[0])
+    out['HISTORY'] = (f'HyperCube: WAVE-TAB axis from {extname}.{colname} '
+                      + ('linearised exactly' if linear else
+                         f'NON-LINEAR (max {dev:.3g} ch off a line); explicit axis used'))
+    return out, wl, linear
+
+
+_SIP_RE = re.compile(r'^(A|B|AP|BP)_(\d+_\d+|ORDER|DMAX)$')
+_DISTORTION_PREFIXES = ('D2IM', 'CPDIS', 'CQDIS', 'DP1', 'DP2', 'DQ1', 'DQ2', 'CPERR', 'CQERR')
+
+
+def strip_2d_distortion(header):
+    """Remove SIP / distortion-paper cards a 3-D cube header cannot use.
+
+    Spitzer IRS cubes (CUBISM/SIMLA) copy the FIRST raw frame's keywords into
+    the cube header, including the peak-up array's SIP polynomial (A_*, B_*,
+    AP_*, BP_*). It describes the raw detector, not the resampled cube grid
+    (CTYPE1/2 carry no '-SIP'), and astropy refuses any 3-D WCS that has it.
+    Returns `(header, removed_keys)`; the header is a copy only if changed.
+    """
+    if int(header.get('NAXIS', 0) or 0) < 3 and 'CTYPE3' not in header:
+        return header, []
+    keys = [k for k in header.keys()
+            if _SIP_RE.match(k) or k.startswith(_DISTORTION_PREFIXES)]
+    if not keys:
+        return header, []
+    out = header.copy()
+    for k in dict.fromkeys(keys):
+        while k in out:
+            del out[k]
+    for i in (1, 2):
+        ct = str(out.get(f'CTYPE{i}', ''))
+        if ct.endswith('-SIP'):
+            out[f'CTYPE{i}'] = ct[:-4]
+    return out, list(dict.fromkeys(keys))
+
+
+def normalise_cube_header(header, hdul):
+    """Make a cube header readable by plain WCS / CRVAL3 code.
+
+    Resolves a -TAB spectral axis and strips unusable 2-D distortion cards.
+    Returns `(header, tab_wavelengths_or_None, notes)`.
+    """
+    notes, wl = [], None
+    if is_tab_spectral(header):
+        header, wl, linear = tab_spectral_axis(header, hdul)
+        notes.append(f"spectral axis from -TAB table: {wl[0]:.5g}–{wl[-1]:.5g} "
+                     f"{header.get('CUNIT3', '')}"
+                     + ('' if linear else ' (non-linear; tabulated values used)'))
+    header, removed = strip_2d_distortion(header)
+    if removed:
+        notes.append(f'ignored {len(removed)} 2-D distortion cards (SIP from the '
+                     f'raw frames; they do not apply to the cube grid)')
+    return header, wl, notes
+
+
 def cube_axes(header):
     """The spectral axis (Å) implied by a cube header, or None."""
     n = header.get('NAXIS3')

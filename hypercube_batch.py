@@ -99,7 +99,9 @@ def load_cube(path, ext=None, with_data=True):
         # the precision of every spectrum relative to what the GUI fits, and
         # showed up as ~1e-3 disagreement in sigma_fit against the same model.
         data = np.asarray(hdul[ext].data) if with_data else None
-    wl = HT.cube_axes(header)
+        # Spitzer IRS CUBISM/SIMLA: WAVE-TAB axis + stray SIP cards.
+        header, tab_wl, _ = HT.normalise_cube_header(header, hdul)
+    wl = tab_wl if tab_wl is not None else HT.cube_axes(header)
     if wl is None:
         raise ValueError(f'{path}[{ext}]: no spectral WCS (CRVAL3/CDELT3)')
     with warnings.catch_warnings():
@@ -146,7 +148,7 @@ def write_fit_csv(path, df_obs, df_cont, df, df_fit, df_stellar, flux_unit):
         w.writerow(df_obs.columns); w.writerows(df_obs.values); w.writerow([])
         w.writerow(['wavelength scale factor', 'flux scale factor',
                     'flux unit', 'wavelength unit', 'velocity unit'])
-        w.writerow([1, 1, flux_unit, 'Angstrom', 'km/s']); w.writerow([])
+        w.writerow([1, 1, flux_unit, HC.wave_unit_name(), 'km/s']); w.writerow([])
         for frame in (df_cont, df, df_fit):
             out = HC.to_export_units(frame)
             w.writerow(out.columns); w.writerows(out.values); w.writerow([])
@@ -208,6 +210,13 @@ def run_target(template, row, args, out_dir):
     data, header, wl, wcs, ext = load_cube(row['cube_path'],
                                            row.get('cube_ext') or None,
                                            with_data=not args.dry_run)
+    # Templates hold REST wavelengths in Å and the LSF tables are in Å, so a
+    # cube in another spectral unit (µm: JWST, Spitzer IRS) cannot be expanded
+    # against them — refuse rather than produce an empty coverage report.
+    if HC.set_wave_unit(HC.wave_unit_from_header(header)) != 'A':
+        raise ValueError(f"{row['cube_path']}: spectral axis is in "
+                         f"{HC.wave_unit_name()}; batch templates are Å-only. "
+                         f"Fit this cube in the GUI.")
 
     # Self-sky, applied before anything reads the cube so the gate, the noise
     # model and the fit all see the same data. The mask is rebuilt here from a

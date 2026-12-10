@@ -70,7 +70,7 @@ def _error_text(content):
 
 def tap(url, adql, ra_col='ra', dec_col='dec', frame='ICRS'):
     """A TAP provider. `adql` is 'columns FROM table [WHERE extra]'."""
-    def run(ra, dec, r):
+    def run(ra, dec, r, positions_only=False):
         body, _, extra = adql.partition(' WHERE ')
         q = (f"SELECT TOP {MAX_ROWS} {body} WHERE "
              f"CONTAINS(POINT('{frame}',{ra_col},{dec_col}),CIRCLE('{frame}',{ra:.7f},{dec:.7f},{r:.7f}))=1"
@@ -91,10 +91,12 @@ def tap(url, adql, ra_col='ra', dec_col='dec', frame='ICRS'):
 def vizier(table, ra_col='_RAJ2000', dec_col='_DEJ2000', host=VIZIER_HOSTS[0]):
     """A VizieR cone search. `_RAJ2000/_DEJ2000` are computed by VizieR, so every
     table has them, in decimal degrees, whatever its own columns are."""
-    def run(ra, dec, r):
-        res = _session(45).get(host + '/viz-bin/votable', params={
-            '-source': table, '-c': f'{ra:.7f} {dec:+.7f}', '-c.rd': f'{r:.7f}',
-            '-out.max': MAX_ROWS, '-out.add': '_RAJ2000,_DEJ2000'})
+    def run(ra, dec, r, positions_only=False):
+        params = {'-source': table, '-c': f'{ra:.7f} {dec:+.7f}', '-c.rd': f'{r:.7f}',
+                  '-out.max': MAX_ROWS}
+        # Counting needs positions only: '-out' replaces the table's own columns.
+        params['-out' if positions_only else '-out.add'] = '_RAJ2000,_DEJ2000'
+        res = _session(45).get(host + '/viz-bin/votable', params=params)
         res.raise_for_status()
         try:
             df = _votable(_text_columns(res.content))
@@ -138,7 +140,8 @@ PRESETS = [
     Catalog('simbad', 'SIMBAD', 'All', description='Named objects from the literature, with type and redshift',
             providers=[tap(f'https://{h}/simbad/sim-tap', 'main_id, otype, rvz_redshift, nbref, ra, dec FROM basic')
                        for h in ('simbad.harvard.edu', 'simbad.cds.unistra.fr')],
-            name_col=('main_id',), info=('otype', 'rvz_redshift'), color='#f97316', marker='s'),
+            name_col=('main_id',), info=('otype', 'rvz_redshift'), color='#f97316', marker='o'),
+    # No squares anywhere: a square marker reads as the spaxel cursor on the cube.
     Catalog('ned', 'NED', 'All', description='Extragalactic objects, with type and redshift',
             providers=[tap('https://ned.ipac.caltech.edu/tap', '* FROM NEDTAP.objdir', frame='J2000')],
             name_col=('prefname',), info=('prefphytype', 'z'), color='#22d3ee', marker='D'),
@@ -225,13 +228,20 @@ def catalogs_from_records(recs):
 
 
 # ── query -> layer ───────────────────────────────────────────────────────────
-def query(cat, ra, dec, radius_deg):
+def query(cat, ra, dec, radius_deg, positions_only=False):
     """(DataFrame, ra_col, dec_col, provider label) from the first provider that
-    answers. Raises with every provider's reason when none does."""
+    answers. Raises with every provider's reason when none does. `positions_only`
+    asks VizieR for RA/Dec alone (TAP providers ignore it)."""
     why = []
     for p in cat.providers:
         try:
-            df, rc, dc = p(ra, dec, radius_deg)
+            if positions_only:
+                try:
+                    df, rc, dc = p(ra, dec, radius_deg, positions_only=True)
+                except TypeError:            # a provider without the option
+                    df, rc, dc = p(ra, dec, radius_deg)
+            else:
+                df, rc, dc = p(ra, dec, radius_deg)
             low = {c.lower(): c for c in df.columns}        # services disagree on case
             return df, low[rc.lower()], low[dc.lower()], p.label
         except Exception as e:
@@ -242,17 +252,23 @@ def query(cat, ra, dec, radius_deg):
 _SKIP = re.compile(r'^_|^e_|^f_|^(ra|de)|recno|objid|^[lb]ii$|htm|uid|seq', re.I)
 
 
-def catalog_layer(cat, header, nx, ny, wide=False):
-    """Query `cat` around the cube and return a CatalogLayer. wide=False keeps
-    sources inside the cube's own field (plus one pixel); True keeps the 3x field
-    the image layers cover."""
+def field_cone(header, nx, ny, wide=False):
+    """(ra, dec, radius_deg, bx, by): the cone enclosing the cube's field and
+    the pixel box a source must fall in. wide=False is the cube's own field
+    (plus one pixel); True is the 3x field the image layers cover."""
     w = hcsky.cube_celestial_wcs(header, nx, ny)
     px, py = (nx + 1, ny + 1) if wide else (1, 1)
     bx, by = (-0.5 - px, nx - 0.5 + px), (-0.5 - py, ny - 0.5 + py)
     c = w.pixel_to_world((nx - 1) / 2, (ny - 1) / 2).icrs
     r = float(np.max(c.separation(w.pixel_to_world([bx[0], bx[0], bx[1], bx[1]],
                                                    [by[0], by[1], by[0], by[1]])).deg))
-    df, rc, dc, via = query(cat, float(c.ra.deg), float(c.dec.deg), r)
+    return float(c.ra.deg), float(c.dec.deg), r, bx, by
+
+
+def _in_field(cat, header, nx, ny, wide, positions_only=False):
+    """Query and cut to the field: (df, ra, dec, x, y, inside, rc, dc, via, truncated)."""
+    ra0, dec0, r, bx, by = field_cone(header, nx, ny, wide)
+    df, rc, dc, via = query(cat, ra0, dec0, r, positions_only=positions_only)
     truncated = len(df) >= MAX_ROWS
     df = df[np.isfinite(df[rc].astype(float)) & np.isfinite(df[dc].astype(float))]
     if cat.keep is not None and len(df):
@@ -260,6 +276,52 @@ def catalog_layer(cat, header, nx, ny, wide=False):
     ra, dec = df[rc].to_numpy(float), df[dc].to_numpy(float)
     x, y = hcsky.sky_to_cube(header, nx, ny, ra, dec) if len(df) else (np.zeros(0), np.zeros(0))
     inside = (x > bx[0]) & (x < bx[1]) & (y > by[0]) & (y < by[1])
+    return df, ra, dec, x, y, inside, rc, dc, via, truncated
+
+
+def count_in_field(cat, header, nx, ny, wide=False):
+    """(n sources inside the cube's field, truncated?, provider label).
+
+    The same cone and pixel box as `catalog_layer`, so the number is what
+    adding the catalog would draw. A catalog with a row filter (`keep`) needs
+    its columns, so it is queried in full; any other table fetches positions
+    only, which keeps counting hundreds of VizieR tables affordable.
+    """
+    _df, _ra, _dec, _x, _y, inside, _rc, _dc, via, truncated = _in_field(
+        cat, header, nx, ny, wide, positions_only=cat.keep is None)
+    return int(np.count_nonzero(inside)), bool(truncated), via
+
+
+def field_key(header, nx, ny, wide=False):
+    """Cache key for counts in this field (the cone, the box and `wide`)."""
+    ra0, dec0, r, _bx, _by = field_cone(header, nx, ny, wide)
+    return hcsky._cache_key('field-counts', round(ra0, 5), round(dec0, 5), round(r, 6),
+                            int(nx), int(ny), bool(wide))
+
+
+def load_counts(key, max_age_days=7):
+    """{catalog id: [n, truncated]} counted earlier for this field, or {}."""
+    path = hcsky.cache_dir() / f'counts_{key}.json'
+    try:
+        if time.time() - path.stat().st_mtime < max_age_days * 86400:
+            return json.loads(path.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def save_counts(key, counts):
+    try:
+        (hcsky.cache_dir() / f'counts_{key}.json').write_text(json.dumps(counts))
+    except Exception:
+        pass
+
+
+def catalog_layer(cat, header, nx, ny, wide=False):
+    """Query `cat` around the cube and return a CatalogLayer. wide=False keeps
+    sources inside the cube's own field (plus one pixel); True keeps the 3x field
+    the image layers cover."""
+    df, ra, dec, x, y, inside, rc, dc, via, truncated = _in_field(cat, header, nx, ny, wide)
     if not inside.any():
         raise NoSources(f'no sources in {"this field" if wide else "the cube field"}, according to {via}')
     df = df[inside].reset_index(drop=True)

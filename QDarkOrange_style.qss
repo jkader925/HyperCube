@@ -233,6 +233,15 @@ QPushButton[cellRole="map"]:hover
     border: 1px solid #38bdf8;
 }
 
+/* The map currently shown on the cube (stays lit until another field is drawn) */
+QPushButton[cellRole="map"][activeMap="true"]
+{
+    color: #0b1220;
+    background-color: #38bdf8;
+    border: 1px solid #7dd3fc;
+    font-weight: bold;
+}
+
 /* Subtle destructive icon button (region / line delete) */
 QPushButton[cellRole="danger"]
 {

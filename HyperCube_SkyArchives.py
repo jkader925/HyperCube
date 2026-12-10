@@ -225,6 +225,40 @@ ARCHIVES = {'MAST': search_mast, 'ESO': search_eso, 'IRSA': search_irsa,
             'Chandra': search_chandra, 'HEASARC': search_heasarc}
 
 
+# ── sky-survey images that are also HiPS surveys ─────────────────────────────
+# The archive browser is for pointed observations (HST, JWST, Spitzer, Herschel,
+# ESO, Chandra, XMM …). The archives also return tiles / cutouts of the large
+# sky surveys — Pan-STARRS from MAST, 2MASS / AllWISE / unWISE from IRSA, Planck
+# inside IRSA's DustPedia collection — and every one of those is already offered,
+# whole-field, by "Browse all surveys covering this field" (CDS MocServer HiPS).
+# Listing them twice only buries the pointed data, so they are dropped here.
+# Checked against what the archives return for a real field (IIIZw035): PS1
+# GPC1, wise_allwise, wise_unwise, twomass_extsrc, herschel_dustpedia HFI/LFI.
+_SURVEY_RULES = (
+    # (label, test on 'collection instrument' lower-cased, or on the instrument)
+    ('Pan-STARRS', lambda c, i: c == 'ps1' or 'panstarrs' in c),
+    ('AllWISE / unWISE / WISE', lambda c, i: c.startswith('wise') or 'neowise' in c
+                                            or i == 'wise'),
+    ('2MASS', lambda c, i: c.startswith('twomass') or '2mass' in c or '2mass' in i),
+    ('SDSS', lambda c, i: c.startswith('sdss') or i == 'sdss'),
+    ('DSS', lambda c, i: c.startswith('dss')),
+    ('GALEX', lambda c, i: c.startswith('galex') or i == 'galex'),
+    ('Planck', lambda c, i: c.startswith('planck') or i in ('hfi', 'lfi')),
+    ('IRAS / IRIS', lambda c, i: c.startswith(('iras', 'iris')) or i == 'iras'),
+    ('AKARI all-sky', lambda c, i: c.startswith('akari') and 'fis' in i),
+)
+
+
+def survey_duplicate(img):
+    """The name of the HiPS sky survey `img` is a piece of, or None for a
+    pointed observation the survey browser does not offer."""
+    c, i = img.collection.strip().lower(), img.instrument.strip().lower()
+    for label, test in _SURVEY_RULES:
+        if test(c, i):
+            return label
+    return None
+
+
 # ── reading images ───────────────────────────────────────────────────────────
 class NotPartial(Exception):
     """This file cannot be read in part (no byte ranges, or compressed): the whole

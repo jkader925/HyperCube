@@ -1,0 +1,133 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<link rel="stylesheet" href="xterm.css">
+<style>
+  html, body { margin: 0; height: 100%; background: #12151c; overflow: hidden; }
+  #term { position: absolute; inset: 4px 2px 2px 6px; }
+  /* Chromium's own scrollbar is 0 px here (overlay style) and scrolls a DOM box
+     that can lag the buffer; it is hidden and replaced by #sb, which reads the
+     buffer itself. Fit leaves a 15 px gutter on the right, where #sb sits. */
+  .xterm .xterm-viewport::-webkit-scrollbar { width: 0; height: 0; }
+  #sb { position: absolute; top: 6px; bottom: 4px; right: 3px; width: 9px; z-index: 20;
+        opacity: 0; transition: opacity .35s; }
+  #sb.show { opacity: .55; }
+  #sb.show.active, #sb.show:hover { opacity: 1; }
+  #thumb { position: absolute; left: 2px; right: 2px; min-height: 18px; border-radius: 4px;
+           background: #6b7385; cursor: default; }
+  #sb:hover #thumb, #sb.drag #thumb { left: 1px; right: 1px; background: #8a93a6; }
+</style></head>
+<body><div id="term"></div><div id="sb"><div id="thumb"></div></div>
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script src="xterm.js"></script>
+<script src="addon-fit.js"></script>
+<script>
+// Bytes cross the bridge as base64 so a UTF-8 character split between two
+// reads is reassembled by xterm (it accepts partial UTF-8 in a Uint8Array).
+function b64ToBytes(s) { const b = atob(s), u = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+const params = new URLSearchParams(location.search);
+const term = new Terminal({
+  fontFamily: 'Menlo, "SF Mono", Monaco, "DejaVu Sans Mono", monospace',
+  fontSize: parseInt(params.get('fs') || '12', 10), cursorBlink: true, scrollback: 10000,
+  allowProposedApi: true, macOptionIsMeta: true,
+  theme: { background: '#12151c', foreground: '#d7dbe3', cursor: '#f59e0b',
+           selectionBackground: '#3b4252' } });
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById('term'));
+window.hcTerm = term;                    // for tests: buffer inspection
+
+// ── Scrolling ────────────────────────────────────────────────────────────
+// The wheel scrolls the BUFFER (term.scrollLines), accumulating sub-line
+// trackpad deltas, rather than xterm's DOM viewport: small pixel deltas were
+// lost and a stale viewport height stopped scrolling altogether. Apps that
+// asked for the mouse (mouse tracking) or run full-screen (alternate buffer:
+// xterm turns the wheel into arrow keys) keep xterm's own handling.
+function rowHeight() {
+  const scr = document.querySelector('.xterm-screen');
+  const h = scr ? scr.clientHeight / Math.max(1, term.rows) : 0;
+  return h > 1 ? h : 16;
+}
+let wheelAcc = 0;
+function onWheel(e) {
+  if (term.modes.mouseTrackingMode !== 'none' || term.buffer.active.type === 'alternate') return true;
+  if (e.deltaY === 0) return false;
+  const rh = rowHeight();
+  let px = e.deltaY;
+  if (e.deltaMode === 1) px *= rh; else if (e.deltaMode === 2) px *= rh * term.rows;
+  if (wheelAcc !== 0 && Math.sign(wheelAcc) !== Math.sign(px)) wheelAcc = 0;   // reversed
+  wheelAcc += px;
+  const n = Math.trunc(wheelAcc / rh);
+  if (n !== 0) { wheelAcc -= n * rh; term.scrollLines(n); }
+  if (e.cancelable) e.preventDefault();
+  return false;
+}
+term.attachCustomWheelEventHandler(onWheel);
+
+// A thin scrollbar drawn from the buffer: thumb = visible rows / all rows.
+const sb = document.getElementById('sb'), thumb = document.getElementById('thumb');
+let activeTimer = null, drag = null;
+function geometry() {
+  const b = term.buffer.active, H = sb.clientHeight;
+  const total = b.baseY + term.rows;
+  const h = Math.max(18, Math.round(H * term.rows / Math.max(total, 1)));
+  return { b: b, H: H, h: h, span: Math.max(1, H - h) };
+}
+function updateBar(flash) {
+  const g = geometry();
+  const scrollable = g.b.type !== 'alternate' && g.b.baseY > 0;
+  sb.classList.toggle('show', scrollable);
+  if (!scrollable) return;
+  thumb.style.height = g.h + 'px';
+  thumb.style.top = Math.round(g.span * g.b.viewportY / g.b.baseY) + 'px';
+  if (flash) {
+    sb.classList.add('active');
+    clearTimeout(activeTimer);
+    activeTimer = setTimeout(function () { sb.classList.remove('active'); }, 900);
+  }
+}
+term.onScroll(function () { updateBar(true); });
+term.onWriteParsed(function () { updateBar(false); });
+term.onResize(function () { updateBar(false); });
+term.buffer.onBufferChange(function () { updateBar(false); });
+thumb.addEventListener('mousedown', function (e) {
+  drag = { y: e.clientY, line: term.buffer.active.viewportY };
+  sb.classList.add('drag');
+  e.preventDefault(); e.stopPropagation();
+});
+document.addEventListener('mousemove', function (e) {
+  if (!drag) return;
+  const g = geometry();
+  term.scrollToLine(Math.round(drag.line + (e.clientY - drag.y) * g.b.baseY / g.span));
+});
+document.addEventListener('mouseup', function () {
+  if (drag) { drag = null; sb.classList.remove('drag'); term.focus(); }
+});
+sb.addEventListener('mousedown', function (e) {           // click the track: page
+  if (e.target !== sb) return;
+  term.scrollPages(e.offsetY < thumb.offsetTop ? -1 : 1);
+  e.preventDefault(); e.stopPropagation();
+});
+sb.addEventListener('wheel', function (e) {               // wheel over the bar scrolls too
+  if (onWheel(e) && e.cancelable) e.preventDefault();
+}, { passive: false });
+window.hcUpdateBar = updateBar;
+function bufferText() { const b = term.buffer.active, out = [];
+  for (let i = 0; i < b.length; i++) { const l = b.getLine(i); if (l) out.push(l.translateToString(true)); }
+  return out.join('\n'); }
+window.hcBufferText = bufferText;
+new QWebChannel(qt.webChannelTransport, function (ch) {
+  const pty = ch.objects.pty;
+  window.hcPty = pty;                    // for tests: drive input as keystrokes would
+  pty.output.connect(function (b64) { term.write(b64ToBytes(b64)); });
+  pty.cleared.connect(function () { term.reset(); });
+  term.onData(function (d) { pty.input(d); });
+  term.onBinary(function (d) { pty.input(d); });
+  term.onResize(function (sz) { pty.resize(sz.cols, sz.rows); });
+  const refit = function () { try { fit.fit(); } catch (e) {} };
+  new ResizeObserver(refit).observe(document.getElementById('term'));
+  refit();
+  pty.ready(term.cols, term.rows);
+  term.focus();
+});
+</script></body></html>

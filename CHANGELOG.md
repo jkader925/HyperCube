@@ -10,6 +10,102 @@ output formats, and every such change is called out under **Output format** belo
 
 ---
 
+## [v0.7.0] — 2026-12-10
+
+The **Support Astronomer** (experimental): AI agent CLIs (Claude Code, Codex) that see and
+drive the HyperCube window over MCP, watched and undoable. Also infrared cubes in their own
+spectral unit (JWST, Spitzer IRS), the Workbench tool panel, target coordinates from the
+header, and a fix that changes fit results: velocity ties to bracketed line names.
+
+### Added — Support Astronomer (experimental)
+
+`HyperCube_Agent.py` (Qt-free, stdlib-only MCP server on 127.0.0.1 with a per-session token),
+`HyperCube_AgentTools.py`, `HyperCube_AgentWatch.py`, `HyperCube_Terminal.py` +
+`HyperCube_Pty.py` + `hypercube_term/` (xterm.js 5.5.0 in QtWebEngine on a real pty),
+`hypercube_mcp_bridge.py`, and `AGENT_GUIDE.md`, the guide the server hands every agent.
+
+- **Support → Support Astronomer (experimental)…** opens a Support tab: pick Claude Code or
+  Codex (whichever is installed) and it starts in a terminal inside HyperCube, already
+  connected. **Support → Agent Server…** lets an agent in your own terminal connect instead.
+  The token never appears in a command line: Claude Code reads it from a 0600 config file,
+  Codex from an environment variable.
+- **What an agent can do:** inspect the cube, spectra, fits and maps (with screenshots);
+  build a model (continuum regions, lines, bounds, fixing σ at the instrumental width,
+  constraints and K-groups — validated by building the fit parameters); set the S/N gate;
+  fit a spaxel or the cube; Rectify; Mask Spaxels; Self-Sky; pPXF stellar continua; add
+  survey images and catalog layers and read catalog sources.
+- **What it cannot do:** write into FITS files (Self-Sky *Write to FITS* stays GUI-only) or
+  use the archive browser. Slow or file-writing actions ask you in a dialog first.
+- **Watching:** a banner strip says what the agent is doing, a cyan box marks the spaxel it
+  is looking at, and model edits flash the Fit tab. **Pause** stops it between actions; a
+  watch-speed setting slows it down to follow. The **Agent Log** lists every action with
+  **Undo** (all-or-nothing per action), **Export** and **Replay**.
+- Requires `pyqtwebengine` for the terminal tab (added to `hypercube.yml`) and a POSIX
+  system (macOS, Linux); on Windows agents connect through *Agent Server…* only.
+- Experimental: the tool set and guide will change, and it has not been through its
+  acceptance testing. Agents make mistakes — check what they fit.
+
+### Added — infrared cubes and spectral units
+
+- **The spectral axis stays in the cube's own unit** (`CUNIT3`): µm for JWST and Spitzer
+  IRS, Å for optical IFUs. Every label follows it, and CSV wavelength columns carry it
+  (`_um`, `_fluxperum`); Å cubes write exactly what they did. Loading a fit CSV whose unit
+  differs from the cube's warns (values are never converted).
+- **Spitzer IRS cubes (CUBISM / SIMLA):** the `WAVE-TAB` spectral axis is read from its
+  table, and the stray SIP cards copied from the raw frames (which a 3-D WCS rejects) are
+  removed (`HyperCube_Templates.normalise_cube_header`). Nominal IRS resolving power per
+  module in `HyperCube_LSF.spitzer_irs_R`.
+- **Line library:** H I Paschen, Brackett, Pfund and Humphreys series, H I 8–7…13–10 and
+  H₂ 0–0 / 1–0 / 2–1 lines (vacuum wavelengths beyond 1.1 µm).
+- Batch templates are Å-only and now refuse a cube in another unit with a clear message.
+
+### Added — interface
+
+- **Workbench:** tools (Sky Layers, Mask Spaxels, Self-Sky, catalogs, the Support tab, the
+  Agent Log) dock as tabs beside Fit Parameters in the lower-right panel; drag a tab off to
+  float it, drop it on the bar to dock it again.
+- **Target coordinates** (`HyperCube_Coords.py`): the source dialogs pre-fill RA/Dec from
+  the best header pair (target keywords before pointing before CRVAL before field centre),
+  amber when unsure, with a *Header field…* picker. NED lookup by position takes the
+  nearest object with a redshift, or a sub-object's host.
+- **Fit progress** (cube fit, Rectify, stellar cube fit) is a full-width strip at the bottom
+  of the main window, visible whatever the Workbench shows.
+- **The fit-map button whose map is on the cube stays highlighted.**
+- Wider line-name column with a tooltip that appears almost immediately; continuum
+  headers may shrink (full name in the tooltip) and stellar-only columns are hidden on
+  non-stellar regions, so region cards no longer squeeze every column.
+- Archive search drops tiles of all-sky surveys already offered by the survey browser;
+  catalog counts for the field are cached.
+
+### Changed — performance
+
+- **Channel-map stepping redraws the cube in place** instead of rebuilding the figure, and
+  sky-layer pixels are cached: 356 → 101 ms per step with a 3000-px colour layer on a
+  Retina display, 110 → 35 ms without layers.
+
+### Fixed
+
+- ⚠️ **Velocity ties to bracketed line names were silently dropped** (since 2026-06-22).
+  `vel == vel_[[N II]_6548]` never parsed, so K-groups, Smart Constraints velocity windows
+  and hand-written velocity ties that reference [N II], [S II], [O III], … fitted those
+  velocities independently. σ and flux ties were unaffected. **Re-run fits that rely on
+  velocity ties to forbidden lines.**
+- Spaxel markers and overlays in a rotated or flipped cube view; the view's rotation /
+  flip now persists for channel maps and every other map.
+
+### Fit kernel
+
+- `HyperCube_fit.ContaminantModel`: an optional field-wide additive spectrum with its own
+  free amplitude per spaxel (`contaminant=`). Not exposed in the GUI; `None` (the default)
+  leaves every fit exactly as before.
+
+### Output format
+
+- Fit CSVs from µm cubes use `_um` / `_fluxperum` wavelength suffixes and record the unit in
+  the scale/units row. Å cubes are unchanged.
+
+---
+
 ## [v0.6.0] — 2026-12-07
 
 Sky Layers (multi-layer survey, archive and catalog imaging behind the cube), a

@@ -5,7 +5,8 @@ a = Analysis(
     ['hypercube.py'],
     pathex=[],
     binaries=[],
-    datas=[('hypercube_logo.png', '.'), ('hypercube_icon.png', '.'), ('QDarkOrange_style.qss', '.'), ('LineLibrary.csv', '.')],
+    datas=[('hypercube_logo.png', '.'), ('hypercube_icon.png', '.'), ('QDarkOrange_style.qss', '.'), ('LineLibrary.csv', '.'),
+           ('AGENT_GUIDE.md', '.'), ('hypercube_term', 'hypercube_term')],
     hiddenimports=[
         'astroquery',
         'astroquery.ipac.ned',

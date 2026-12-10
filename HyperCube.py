@@ -8,7 +8,7 @@ Created on Fri Mar 28 15:01:22 2025
 
 # Real module attribute (it used to sit inside the docstring, where nothing could
 # read it and it went stale). Keep in step with CHANGELOG.md and the git tag.
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 
@@ -46,6 +46,17 @@ warnings.filterwarnings('ignore', category=VerifyWarning)
 
 from PyQt5 import QtWidgets, QtGui
 from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QEventLoop, QEvent, QObject, QPoint, pyqtSignal, QThread
+
+# QtWebEngine (the Support tab's terminal) must be imported, or OpenGL contexts
+# shared, BEFORE the QApplication exists; importing it later raises. It costs
+# ~0.05 s, and HyperCube runs fine without it (the Support tab then says so).
+try:
+    from PyQt5.QtCore import QCoreApplication as _QCA
+    if _QCA.instance() is None:
+        _QCA.setAttribute(Qt.AA_ShareOpenGLContexts)
+    from PyQt5 import QtWebEngineWidgets as _QtWebEngineWidgets  # noqa: F401
+except Exception:
+    _QtWebEngineWidgets = None
 from PyQt5.QtWidgets import (
     QVBoxLayout, QPushButton, QLineEdit, QScrollArea, QGridLayout,
     QWidget, QLabel, QFrame, QMenu, QTextEdit, QMainWindow,
@@ -63,6 +74,8 @@ import HyperCube_fit  # Qt-free per-spaxel fit kernel (shared by serial + parall
 import HyperCube_Noise  # Qt-free variance/error-cube discovery + empirical noise
 import HyperCube_LSF    # Qt-free instrument line-spread functions
 import HyperCube_Templates as hct  # Qt-free rest-frame model templates
+import HyperCube_Coords as hcoord  # Qt-free target coordinates from headers + NED by position
+import HyperCube_Agent as hcagent   # Qt-free MCP server for the Support Astronomer (stdlib only)
 import HyperCube_Sky as hcsky  # Qt-free Sky Layers: layer stack, geometry, HiPS cutouts
 import HyperCube_SkyArchives as hcarch  # Qt-free archive images + local FITS for Sky Layers
 import HyperCube_SkyCatalogs as hccat  # Qt-free catalog sources (SIMBAD, NED, Gaia, VizieR…)
@@ -70,6 +83,7 @@ import HyperCube_Quality as hcq  # Qt-free fit-quality criteria (Rectify goodnes
 import HyperCube_SmartConstraints as hcsc  # Qt-free auto-constraint/K-group logic
 import HyperCube_SelfSky as hcss  # Qt-free self-sky subtraction (SPEC: HyperCube_SelfSky_SPEC.md)
 import HyperCube_VelocitySeed as hcvs  # Qt-free per-spaxel velocity seeds for cube fits
+import HyperCube_Workbench as hcwb  # Workbench: tabbed tool panel (SPEC: HyperCube_Workbench_SPEC.md)
 try:
     import HyperCube_pPXF as hcppxf
 except Exception as _e:
@@ -770,7 +784,85 @@ def sigma_kms_to_wl(sigma_kms, centroid_wl):
 # `to_export_units()` renames + converts on the way out; `from_export_units()`
 # inverts it on the way in and still accepts the pre-units CSVs written by
 # earlier versions (σ in Å, with derived *_kms companions).
-UNIT_SUFFIXES = ('_fluxperA', '_flux', '_kms', '_deg', '_pix', '_A')
+# The spectral axis is kept in the cube's OWN unit (CUNIT3): Å for optical
+# IFUs, µm for JWST and Spitzer IRS. `WAVE_UNIT` is that unit's token; every
+# label and the CSV suffixes ('_A' / '_um' / '_nm', '_fluxperA' / …) follow it,
+# so an Å cube writes exactly what it always did.
+WAVE_UNIT = 'A'
+_WAVE_UNITS = {   # token: (display label, CSV/FITS name, length in metres, decimals)
+    'A':  ('Å',  'Angstrom', 1e-10, 2),
+    'nm': ('nm', 'nm',       1e-9,  3),
+    'um': ('µm', 'um',       1e-6,  5),
+}
+_WAVE_UNIT_ALIASES = {
+    'a': 'A', 'aa': 'A', 'angstrom': 'A', 'angstroms': 'A', 'ang': 'A', 'å': 'A',
+    '0.1nm': 'A', '1e-10m': 'A',
+    'nm': 'nm', 'nanometer': 'nm', 'nanometers': 'nm', 'nanometre': 'nm', '1e-9m': 'nm',
+    'um': 'um', 'µm': 'um', 'μm': 'um', 'micron': 'um', 'microns': 'um',
+    'micrometer': 'um', 'micrometers': 'um', 'micrometre': 'um', '1e-6m': 'um',
+}
+WAVE_SUFFIXES = tuple('_' + t for t in _WAVE_UNITS)
+UNIT_SUFFIXES = (tuple('_fluxper' + t for t in _WAVE_UNITS)
+                 + ('_flux', '_kms', '_deg', '_pix') + WAVE_SUFFIXES)
+
+
+def parse_wave_unit(text):
+    """Token ('A', 'nm', 'um') for a unit string such as CUNIT3, or None."""
+    key = str(text or '').strip().lower().replace(' ', '')
+    if key in ('', 'none'):
+        return None
+    return _WAVE_UNIT_ALIASES.get(key)
+
+
+def wave_unit_from_header(header, axis=3):
+    """The spectral unit a cube header declares, defaulting to Å.
+
+    Optical cubes very often omit CUNIT3 (KCWI, older MUSE) and are in Å, so
+    a missing card means Å. An unrecognised one is reported and treated as Å
+    rather than guessed at.
+    """
+    raw = header.get(f'CUNIT{axis}') if header is not None else None
+    tok = parse_wave_unit(raw)
+    if tok is None:
+        if raw not in (None, '') and str(raw).strip():
+            print(f"Warning: spectral unit CUNIT{axis} = '{raw}' not recognised "
+                  f"- labelling the axis in Angstrom.")
+        return 'A'
+    return tok
+
+
+def set_wave_unit(token):
+    """Install the spectral unit every label and CSV suffix uses."""
+    global WAVE_UNIT
+    WAVE_UNIT = token if token in _WAVE_UNITS else 'A'
+    return WAVE_UNIT
+
+
+def wave_unit_after_scale(token, factor):
+    """Unit of an axis in `token` multiplied by `factor` (µm × 1e4 → Å), or None."""
+    try:
+        length = _WAVE_UNITS[token][2] / float(factor)
+    except Exception:
+        return None
+    for t, (_, _, m, _) in _WAVE_UNITS.items():
+        if abs(length / m - 1) < 1e-6:
+            return t
+    return None
+
+
+def wave_label(token=None):
+    """Display label of the spectral unit ('Å', 'µm', 'nm')."""
+    return _WAVE_UNITS[token or WAVE_UNIT][0]
+
+
+def wave_unit_name(token=None):
+    """Name written to CSV/FITS ('Angstrom', 'um', 'nm')."""
+    return _WAVE_UNITS[token or WAVE_UNIT][1]
+
+
+def wave_decimals(token=None):
+    """Decimals that keep a wavelength to ~1 km/s in this unit."""
+    return _WAVE_UNITS[token or WAVE_UNIT][3]
 
 # σ columns stored internally in Å → exported in km/s using this centroid column.
 SIGMA_KMS_PAIRS = (
@@ -824,10 +916,38 @@ _CONT_COL_UNITS = {
 }
 
 _CONT_RE = re.compile(r'^(cont_region\d+_)(.+)$')
+_CONT_XSTART_RE = re.compile(r'^(cont_region\d+_)x_start$')
 
 
-def csv_unit_for(col):
-    """Unit token for an internal column name, or None if it is dimensionless."""
+def fit_row_cont_prefix(row, region_ID, cont=None):
+    """'cont_region{N}_' holding THIS fit row's continuum.
+
+    The kernel numbers regions by their POSITION in df_cont (1-based), not by
+    region_ID — the two part ways as soon as a region is deleted (the survivor
+    keeps region_ID 1 but sits in row 0). Try the position first; otherwise
+    take the one continuum block that is filled in this row (a fit row only
+    carries its own region's columns), which also reads CSVs written under
+    either convention.
+    """
+    def _filled(pfx):
+        try:
+            return np.isfinite(float(row[pfx + 'x_start']))
+        except Exception:
+            return False
+    if isinstance(cont, pd.DataFrame) and 'region_ID' in cont.columns and len(cont):
+        pos = np.flatnonzero(pd.to_numeric(cont['region_ID'], errors='coerce').to_numpy()
+                             == float(region_ID))
+        if len(pos) and _filled(f'cont_region{int(pos[0]) + 1}_'):
+            return f'cont_region{int(pos[0]) + 1}_'
+    for key in getattr(row, 'index', []):
+        m = _CONT_XSTART_RE.match(str(key))
+        if m and _filled(m.group(1)):
+            return m.group(1)
+    return f'cont_region{int(region_ID) + 1}_'
+
+
+def _csv_unit_base(col):
+    """Unit token as tabulated ('A' meaning "the spectral unit"), or None."""
     col = str(col)
     if col in _COL_UNITS:
         return _COL_UNITS[col]
@@ -835,6 +955,20 @@ def csv_unit_for(col):
     if m:
         return _CONT_COL_UNITS.get(m.group(2))
     return None
+
+
+def csv_unit_for(col):
+    """Unit token for an internal column name, or None if it is dimensionless.
+
+    Wavelength-like columns take the current spectral unit (`WAVE_UNIT`):
+    'A' / 'fluxperA' for an Å cube, 'um' / 'fluxperum' for a µm cube.
+    """
+    unit = _csv_unit_base(col)
+    if unit == 'A':
+        return WAVE_UNIT
+    if unit == 'fluxperA':
+        return 'fluxper' + WAVE_UNIT
+    return unit
 
 
 def to_export_units(frame):
@@ -871,16 +1005,19 @@ def from_export_units(frame):
     if legacy:
         out = out.drop(columns=legacy)
 
-    renames, to_angstrom = {}, []
+    renames, to_angstrom, seen_units = {}, [], set()
     for col in out.columns:
         name = str(col)
         for suf in UNIT_SUFFIXES:
             if not name.endswith(suf):
                 continue
             base = name[:-len(suf)]
-            if csv_unit_for(base) is None:
+            if _csv_unit_base(base) is None:
                 continue                      # not a column we renamed — leave it
             renames[col] = base
+            tok = suf[1:].replace('fluxper', '')
+            if tok in _WAVE_UNITS:
+                seen_units.add(tok)
             if suf == '_kms' and base in _SIGMA_COLS:
                 to_angstrom.append(base)
             break
@@ -890,7 +1027,24 @@ def from_export_units(frame):
         if cen_col in out.columns:
             out[sig_col] = [sigma_kms_to_wl(s, c)
                             for s, c in zip(out[sig_col], out[cen_col])]
+    # Which spectral unit the file's wavelength columns were written in (None
+    # for a file with none). Values are NOT converted: they are in the unit of
+    # the cube they were fitted on, which the loader checks against.
+    out.attrs['wave_unit'] = (seen_units.pop() if len(seen_units) == 1 else
+                              (None if not seen_units else 'mixed'))
     return out
+
+
+def check_csv_wave_unit(frames, where=''):
+    """Warn when a loaded CSV's wavelength unit differs from the cube's."""
+    units = {getattr(f, 'attrs', {}).get('wave_unit') for f in frames} - {None}
+    if not units or units == {WAVE_UNIT}:
+        return True
+    shown = ', '.join(sorted(wave_unit_name(u) if u in _WAVE_UNITS else str(u) for u in units))
+    print(f'WARNING: {where or "this CSV"} has wavelengths in {shown}, but the '
+          f'open cube is in {wave_unit_name()}. Values are NOT converted - load '
+          f'the cube it was fitted on.')
+    return False
 
 
 def sigma_at_spaxel(cx, cy):
@@ -1100,7 +1254,10 @@ def _apply_velocity_constraint(found_op, right_side, line_id, df, params):
     if not (np.isfinite(edge) and edge > 0):
         edge = 1000.0
 
-    tail = right_side.split(']', 1)[1].strip()
+    # After the LAST ']': the reference name can itself contain brackets
+    # ('vel_[[N II]_6548] +- 300'); splitting at the first one cut it short, so
+    # every tie to a forbidden line failed to parse and was silently dropped.
+    tail = right_side.rsplit(']', 1)[1].strip()
     try:
         if tail.startswith('+-') or tail.startswith('±'):
             numstr = tail[2:] if tail.startswith('+-') else tail[1:]
@@ -1152,7 +1309,7 @@ def _apply_velocity_constraint(found_op, right_side, line_id, df, params):
         params[offset_name].set(value=init, min=lo, max=hi, vary=True)
     params[cen_self].expr = f'{ratio:.8f} * {cen_ref} + {offset_name}'
     print(f"Velocity constraint: {cen_self} = {ratio:.4f}*{cen_ref} + offset "
-          f"∈ [{lo:.4f}, {hi:.4f}] Å")
+          f"∈ [{lo:.4f}, {hi:.4f}] {wave_label()}")
     return True
 
 
@@ -1733,8 +1890,8 @@ def _fmt_param(value, col_name):
     if np.isinf(v):
         return '-inf' if v < 0 else 'inf'
     unit = csv_unit_for(col_name)
-    if unit == 'A':
-        return f'{v:.2f}'
+    if unit in _WAVE_UNITS:
+        return f'{v:.{wave_decimals(unit)}f}'
     if unit == 'kms':
         return f'{v:.1f}'
     return _fmt(v)
@@ -1791,29 +1948,59 @@ def _load_line_library():
     return _LINE_LIBRARY
 
 
+def _angstrom_per_wave_unit(token=None):
+    """Å in one unit of the current spectral axis (1 for Å, 1e4 for µm)."""
+    return _WAVE_UNITS[token or WAVE_UNIT][2] / 1e-10
+
+
+def _line_library_in_wave_unit():
+    """LineLibrary with `wavelength_AA` expressed in the CUBE's spectral unit.
+
+    The column keeps its name so existing consumers (Smart Constraints'
+    ionization split) work unchanged; only the values are rescaled.
+    """
+    lib = _load_line_library()
+    k = _angstrom_per_wave_unit()
+    if k == 1 or len(lib) == 0:
+        return lib
+    return lib.assign(wavelength_AA=lib['wavelength_AA'].astype(float) / k)
+
+
+def line_name_for(ion, rest_wav):
+    """'[OIII]_5007' in Å; '[NeII]_12.81' in µm (IR convention)."""
+    if WAVE_UNIT == 'A':
+        return f'{ion}_{int(round(rest_wav))}'
+    return f'{ion}_{rest_wav:.{wave_decimals() - 3}f}'
+
+
 def _identify_line(obs_wavelength_AA, redshift):
     """Given an observed wavelength and source redshift, identify the nearest line.
 
     Computes rest_wav = obs_wav / (1 + z), then finds the nearest entry in
-    LineLibrary.csv by rest wavelength.
-    Returns (ion_name, rest_wav_AA) or ('', nan) if redshift is missing/invalid.
+    LineLibrary.csv by rest wavelength. The library is in Å; the observed
+    wavelength and the returned rest wavelength are in the CUBE's unit
+    (`WAVE_UNIT`), so a µm cube is matched against the µm lines.
+    Returns (ion_name, rest_wav) or ('', nan) if redshift is missing/invalid.
     """
     try:
         z = float(redshift)
     except (TypeError, ValueError):
         return '', np.nan
-    if z <= 0 or not np.isfinite(z):
+    # z <= 0 is legitimate for Galactic sources (nebulae, light echoes) and
+    # blueshifted ones; only an unphysical z <= -1 is refused.
+    if z <= -1 or not np.isfinite(z):
         return '', np.nan
 
     lib = _load_line_library()
     if len(lib) == 0:
         return '', np.nan
 
-    rest_wav = obs_wavelength_AA / (1.0 + z)
+    k = _angstrom_per_wave_unit()
+    rest_wav = obs_wavelength_AA * k / (1.0 + z)
     wavs = lib['wavelength_AA'].values.astype(float)
     idx = np.argmin(np.abs(wavs - rest_wav))
     ion_name   = str(lib.iloc[idx]['ion'])
-    nearest_wav = float(wavs[idx])
+    nearest_wav = float(wavs[idx]) / k
     return ion_name, nearest_wav
 
 
@@ -2162,6 +2349,16 @@ def resolving_power_from_header(header, wl=None):
         if R:
             return R, f'NIRSpec {disperser}'
 
+    if instrument.startswith('IRS') or 'SPITZER' in _header_str(header, 'TELESCOP'):
+        aper = _header_str(header, 'APERNAME')
+        lam_um = lam_mid
+        if lam_um and str(header.get('CUNIT3', '')).strip().lower() not in ('um', 'micron', 'microns'):
+            lam_um = lam_um / 1e4 if lam_um > 1000 else lam_um
+        R = HyperCube_LSF.spitzer_irs_R(aper, lam_um)
+        if R:
+            return R, (f'Spitzer IRS {aper} nominal R at {lam_um:.1f} um' if lam_um
+                       else f'Spitzer IRS {aper} nominal R')
+
     if 'MUSE' in instrument and lam_mid:
         R = _muse_resolving_power(lam_mid)
         if R:
@@ -2181,8 +2378,18 @@ def loadable_extensions(hdul):
     (lower = better default) used to pre-select the most likely science array.
     """
     out = []
+    # Coordinate tables a -TAB axis points at (Spitzer IRS 'WCS-TAB') are
+    # part of the cube's WCS, not data to offer in the picker.
+    wcs_tables = set()
+    for hdu in hdul:
+        for i in (1, 2, 3):
+            v = str(_hdr_get(hdu.header, f'PS{i}_0', '') or '').strip().upper()
+            if v:
+                wcs_tables.add(v)
     for ext, hdu in enumerate(hdul):
         header = hdu.header
+        if ext and str(hdu.name or '').strip().upper() in wcs_tables:
+            continue
         try:
             data = hdu.data
         except Exception as e:
@@ -2254,6 +2461,43 @@ class _FitDockPanel(QFrame):
         super().setVisible(visible)
         if bool(visible) != was:
             self.visibilityChanged.emit(bool(visible))
+
+
+class _FastToolTip(QObject):
+    """Show a widget's tooltip ~0.15 s after the pointer enters it, instead of
+    Qt's ~0.7 s wake-up delay (the line-name buttons carry the line's identity
+    and constraints there, and are read while scanning down a region)."""
+    DELAY_MS = 150
+
+    def __init__(self, widget):
+        super().__init__(widget)
+        self._w = widget
+        self._t = QTimer(self)
+        self._t.setSingleShot(True)
+        self._t.timeout.connect(self._show)
+
+    @classmethod
+    def install(cls, widget):
+        if getattr(widget, '_fast_tip', None) is None:
+            widget._fast_tip = cls(widget)
+            widget.installEventFilter(widget._fast_tip)
+
+    def _show(self):
+        w = self._w
+        try:
+            if w.underMouse() and w.toolTip():
+                QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), w.toolTip(), w)
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QEvent.Enter:
+            self._t.start(self.DELAY_MS)
+        elif t in (QEvent.Leave, QEvent.MouseButtonPress, QEvent.Hide):
+            self._t.stop()
+            QtWidgets.QToolTip.hideText()
+        return False
 
 
 class FrameButton(QPushButton):
@@ -2436,6 +2680,312 @@ def install_error_handler(viewer):
         box.buttonClicked.connect(lambda b: viewer.save_session() if b is save else None)
         box.show()
     sys.excepthook = hook
+
+
+class SourceCoordsBox(QWidget):
+    """Target RA/Dec for the source dialogs: filled from the header, editable.
+
+    The best header position is filled in automatically (see
+    `HyperCube_Coords.header_candidates`); when HyperCube is not sure it is
+    the target (no target keyword, or target keywords disagree) the line under
+    the boxes says so in amber. "Header field…" lets the user choose any
+    other position the header states, or any two keywords. The boxes accept
+    decimal degrees or sexagesimal (RA in hours). The values persist on the
+    viewer for the current cube, so reopening the dialog keeps a choice.
+    """
+
+    _AMBER = '#d08c1a'
+
+    def __init__(self, viewer, parent=None):
+        super().__init__(parent)
+        self.viewer = viewer
+        form = QFormLayout(self)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.ra_edit = QLineEdit()
+        self.ra_edit.setPlaceholderText('deg or hh:mm:ss.s')
+        self.dec_edit = QLineEdit()
+        self.dec_edit.setPlaceholderText('deg or ±dd:mm:ss')
+        self.pick_btn = QPushButton('Header field…')
+        self.pick_btn.setToolTip('Choose which header keywords give the target position')
+        dec_row = QHBoxLayout()
+        dec_row.setContentsMargins(0, 0, 0, 0)
+        dec_row.addWidget(self.dec_edit, 1)
+        dec_row.addWidget(self.pick_btn)
+        form.addRow('RA:', self.ra_edit)
+        form.addRow('Dec:', dec_row)
+        self.origin = QLabel('')
+        self.origin.setWordWrap(True)
+        self.origin.setStyleSheet('font-size: 11px; color: gray;')
+        form.addRow(self.origin)
+        self.ra_edit.textEdited.connect(self._typed)
+        self.dec_edit.textEdited.connect(self._typed)
+        self.pick_btn.clicked.connect(self._pick)
+        self._populate()
+
+    # ── state ────────────────────────────────────────────────────────────────
+    def _header(self):
+        return FITS_HEADER
+
+    def _shape(self):
+        return getattr(FITS_DATA, 'shape', None) if FITS_DATA is not None else None
+
+    def _remember(self, origin, warn=False):
+        self.viewer._source_coords = {'ra': self.ra_edit.text(), 'dec': self.dec_edit.text(),
+                                      'origin': origin, 'warn': warn,
+                                      'path': getattr(self.viewer, 'fits_path', None)}
+
+    def _show_origin(self, text, warn=False):
+        self.origin.setText(text)
+        self.origin.setStyleSheet(f'font-size: 11px; color: {self._AMBER if warn else "gray"};')
+
+    def _set(self, ra, dec):
+        self.ra_edit.setText(f'{ra:.6f}')
+        self.dec_edit.setText(f'{dec:+.6f}')
+
+    @staticmethod
+    def _describe(c):
+        keys = f"{c['ra_key']}/{c['dec_key']}" if c['ra_key'] else c['desc']
+        try:
+            sra, sdec = hcoord.format_sexagesimal(c['ra'], c['dec'])
+            pos = f'{sra} {sdec}'
+        except Exception:
+            pos = ''
+        return keys, pos
+
+    def _populate(self):
+        saved = getattr(self.viewer, '_source_coords', None)
+        if saved and saved.get('path') == getattr(self.viewer, 'fits_path', None):
+            self.ra_edit.setText(saved.get('ra', ''))
+            self.dec_edit.setText(saved.get('dec', ''))
+            self._show_origin(saved.get('origin', ''), saved.get('warn', False))
+            return
+        cands = hcoord.header_candidates(self._header(), self._shape())
+        best, sure, note = hcoord.choose(cands)
+        if best is None:
+            self._show_origin(note, warn=True)
+            return
+        self._set(best['ra'], best['dec'])
+        keys, pos = self._describe(best)
+        text = f'From {keys} ({best["desc"]}) = {pos}' if sure else note
+        self._show_origin(text, warn=not sure)
+        self._remember(text, warn=not sure)
+
+    def _typed(self, *_):
+        self._show_origin('Typed by hand.')
+        self._remember('Typed by hand.')
+
+    def coords(self):
+        """(ra_deg, dec_deg) from the boxes; raises ValueError with a reason."""
+        ra = hcoord.parse_ra(self.ra_edit.text())
+        dec = hcoord.parse_dec(self.dec_edit.text())
+        if ra is None or dec is None:
+            raise ValueError('Enter RA and Dec (degrees, or sexagesimal with RA in hours), '
+                             'or choose a header field.')
+        return ra, dec
+
+    # ── picker ───────────────────────────────────────────────────────────────
+    def _pick(self):
+        header = self._header()
+        if header is None:
+            QMessageBox.information(self, 'Header field', 'Open a cube first.')
+            return
+        cands = hcoord.header_candidates(header, self._shape())
+        try:
+            cur = self.coords()
+        except ValueError:
+            cur = None
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Target position from the header')
+        dlg.setMinimumWidth(ui_px(620))
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel('Positions this header states (best first):'))
+        lst = QtWidgets.QListWidget()
+        for c in cands:
+            keys, pos = self._describe(c)
+            sep = (f' · {hcoord.separation_arcsec(cur[0], cur[1], c["ra"], c["dec"]):.0f}" from current'
+                   if cur else '')
+            item = QtWidgets.QListWidgetItem(
+                f'{keys}  —  {c["desc"]}\n    {c["ra"]:.6f}, {c["dec"]:+.6f}   ({pos}){sep}'
+                + (f'\n    {c["comment"]}' if c['comment'] else ''))
+            lst.addItem(item)
+        if cands:
+            lst.setCurrentRow(0)
+        lay.addWidget(lst, 1)
+
+        # Any two keywords, for headers whose dialect is not recognised.
+        keys = [k for k in header.keys() if k and k not in ('COMMENT', 'HISTORY')]
+        keys = list(dict.fromkeys(keys))
+        custom = QGroupBox('Or use any two keywords')
+        custom.setCheckable(True)
+        custom.setChecked(not cands)
+        cl = QFormLayout(custom)
+        ra_key = QComboBox(); ra_key.setEditable(True); ra_key.addItems(keys)
+        dec_key = QComboBox(); dec_key.setEditable(True); dec_key.addItems(keys)
+        for combo, guess in ((ra_key, ('RA', 'OBJRA', 'TARGRA')), (dec_key, ('DEC', 'OBJDEC', 'TARGDEC'))):
+            for g in guess:
+                if g in keys:
+                    combo.setCurrentText(g)
+                    break
+        preview = QLabel('')
+        cl.addRow('RA keyword:', ra_key)
+        cl.addRow('Dec keyword:', dec_key)
+        cl.addRow(preview)
+        lay.addWidget(custom)
+
+        def _custom_pair():
+            return hcoord.pair_from_keys(header, ra_key.currentText().strip(),
+                                         dec_key.currentText().strip())
+
+        def _update_preview(*_):
+            c = _custom_pair()
+            if c is None:
+                preview.setText(f'{ra_key.currentText()} = {header.get(ra_key.currentText(), "—")!s},  '
+                                f'{dec_key.currentText()} = {header.get(dec_key.currentText(), "—")!s}'
+                                '  → not a valid RA/Dec')
+            else:
+                _, pos = self._describe(c)
+                preview.setText(f'→ {c["ra"]:.6f}, {c["dec"]:+.6f}   ({pos})')
+        ra_key.currentTextChanged.connect(_update_preview)
+        dec_key.currentTextChanged.connect(_update_preview)
+        _update_preview()
+        lst.itemClicked.connect(lambda *_: custom.setChecked(False))
+
+        row = QHBoxLayout()
+        ok = QPushButton('Use'); ok.setDefault(True)
+        cancel = QPushButton('Cancel')
+        row.addStretch(); row.addWidget(ok); row.addWidget(cancel)
+        lay.addLayout(row)
+        cancel.clicked.connect(dlg.reject)
+
+        def _accept():
+            if custom.isChecked():
+                c = _custom_pair()
+                if c is None:
+                    preview.setText(preview.text() + '  — choose two keywords that parse.')
+                    return
+                c['desc'] = 'chosen keywords'
+            else:
+                i = lst.currentRow()
+                if i < 0 or i >= len(cands):
+                    return
+                c = cands[i]
+            self._set(c['ra'], c['dec'])
+            k, pos = self._describe(c)
+            text = f'From {k} ({c["desc"]}) = {pos} — chosen by you.'
+            self._show_origin(text)
+            self._remember(text)
+            dlg.accept()
+        ok.clicked.connect(_accept)
+        lst.itemDoubleClicked.connect(lambda *_: _accept())
+        dlg.exec_()
+
+
+def resolve_coords_with_ned(box, status, dialog, apply_fn, no_z_fn=None):
+    """Shared 'Resolve coordinates (NED)' handler for both source dialogs.
+
+    Queries NED within 0.5' of the box's RA/Dec and takes the NEAREST object
+    WITH a redshift (the old code took NED's first row, which could be a star
+    with none). When the nearest object is a sub-object without one (an H II
+    region 'NGC 3938:[HK83] 116'), its HOST galaxy's redshift is used; only
+    then does the search widen to 2'. Separations are always reported.
+    """
+    try:
+        ra, dec = box.coords()
+    except ValueError as e:
+        status.setText(str(e))
+        return
+
+    def _say(text):
+        status.setText(text)
+        dialog.repaint()
+        QApplication.processEvents()
+
+    _say(f'Querying NED within 0.5\u2032 of RA={ra:.5f}, Dec={dec:+.5f}\u2026')
+    try:
+        rows = hcoord.ned_region(ra, dec, radius_arcmin=0.5)
+    except Exception as e:
+        status.setText(f'NED query failed: {e}')
+        return
+    hit, nearest = hcoord.nearest_with_redshift(rows)
+    note = ''
+    # The target itself may be a catalogued sub-object of a galaxy: take the
+    # host's redshift rather than whatever other galaxy lies within 2'.
+    if nearest is not None and nearest.get('z') is None and nearest['sep_arcsec'] < 5:
+        host = hcoord.host_name(nearest['name'])
+        if host:
+            _say(f'{nearest["name"]} ({nearest["sep_arcsec"]:.1f}\") has no redshift - '
+                 f'looking up its host {host}\u2026')
+            try:
+                hname, hz = hcoord.ned_object_redshift(host)
+            except Exception:
+                hname, hz = host, None
+            if hz is not None:
+                apply_fn(nearest['name'], hz)   # label (if blank) = the target, z = host's
+                status.setText(f'\u2713  z = {hz:.6f}  from host {hname}.  Target matches '
+                               f'{nearest["name"]} ({nearest["sep_arcsec"]:.1f}\" away), '
+                               f'which has no redshift of its own.')
+                return
+    if hit is None:
+        _say('Nothing with a redshift within 0.5\u2032 - widening to 2\u2032\u2026')
+        try:
+            rows2 = hcoord.ned_region(ra, dec, radius_arcmin=2.0)
+            hit, _ = hcoord.nearest_with_redshift(rows2)
+            note = ' (widened to 2\u2032)'
+        except Exception as e:
+            note = f' (2\u2032 search failed: {e})'
+    if hit is None:
+        if nearest is not None:
+            status.setText(f'NED: nearest object {nearest["name"]} ({nearest["sep_arcsec"]:.1f}\") '
+                           f'has no redshift, and nothing nearby does{note}. Enter z by hand.')
+            if no_z_fn is not None:
+                no_z_fn(nearest['name'])
+        else:
+            status.setText(f'NED: no object near these coordinates{note}. Check RA/Dec.')
+        return
+    apply_fn(hit['name'], hit['z'])
+    extra = ''
+    if nearest is not None and nearest['name'] != hit['name']:
+        extra = f'  Nearer: {nearest["name"]} ({nearest["sep_arcsec"]:.1f}\", no z).'
+    status.setText(f'\u2713  z = {hit["z"]:.6f}   (NED matched: {hit["name"]}, '
+                   f'{hit["sep_arcsec"]:.1f}\" away{note}).{extra}')
+
+
+class _GuiInvoker(QObject):
+    """Runs a callable on the GUI thread for a worker thread and hands back its
+    value: the MCP server's request threads must not touch Qt directly."""
+    _run = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._run.connect(self._do, Qt.QueuedConnection)
+
+    @staticmethod
+    def _do(job):
+        try:
+            job['value'] = job['fn']()
+        except BaseException as e:            # re-raised in the calling thread
+            job['error'] = e
+        job['event'].set()
+
+    def __call__(self, fn, timeout=60.0):
+        import threading
+        app = QApplication.instance()
+        if app is None or QThread.currentThread() is app.thread():
+            return fn()                        # already on the GUI thread
+        job = {'fn': fn, 'event': threading.Event()}
+        self._run.emit(job)
+        if not job['event'].wait(timeout):
+            raise hcagent.ToolError(f'HyperCube did not answer within {timeout:.0f} s '
+                                    '(a dialog may be waiting for the user).')
+        if 'error' in job:
+            raise job['error']
+        return job.get('value')
+
+
+class _Relay(QObject):
+    """Carries results from plain worker threads (a ThreadPoolExecutor) back to
+    the GUI thread: emitting from any thread queues the call to the receiver."""
+    got = pyqtSignal(object)
 
 
 class _BackgroundTask(QThread):
@@ -2917,9 +3467,9 @@ class ViewerWindow(QMainWindow):
             lbl.setStyleSheet("color: #ccc; padding: 0 8px;")
             self.status_bar.addPermanentWidget(lbl)
 
-        self.open_fit_params_button = QPushButton("▼  Fit Parameters", self)
+        self.open_fit_params_button = QPushButton("▲  Workbench · Fit Parameters", self)
         self.open_fit_params_button.setFixedHeight(ui_px(22))
-        self.open_fit_params_button.setToolTip("Toggle Fit Parameters panel (Cmd/Ctrl+J)")
+        self.open_fit_params_button.setToolTip("Open / collapse the Workbench and show Fit Parameters (Cmd/Ctrl+J)")
         self.open_fit_params_button.clicked.connect(self.toggle_fit_params_dock)
         self.status_bar.addPermanentWidget(self.open_fit_params_button)
 
@@ -3058,11 +3608,7 @@ class ViewerWindow(QMainWindow):
         """The sky layer a brightness/contrast drag should change: the image
         layer selected in the Sky Layers window while that window is open.
         None means the cube (window closed, or the Cube row selected)."""
-        dlg = getattr(self, '_sky_dlg', None)
-        try:
-            if dlg is None or not dlg.isVisible():
-                return None
-        except RuntimeError:
+        if not self.tool_host.is_open('sky'):
             return None
         layer = self.sky.get(getattr(self, '_sky_selected', None))
         if layer is None or layer.kind != 'image':
@@ -3660,17 +4206,35 @@ class ViewerWindow(QMainWindow):
 
     def _sky_layer_pixels(self, layer):
         """(array to imshow, clim) for a layer in the current view: single-band
-        layers carry brightness/contrast in the clim; colour layers in pixels."""
+        layers carry brightness/contrast in the clim; colour layers in pixels.
+
+        Cached on everything it depends on, and colour layers are handed over as
+        RGBA uint8: recomputing brightness/contrast on a 3000-px colour image and
+        letting matplotlib convert RGB float -> RGBA on every draw cost ~150 ms
+        per redraw, paid again on every channel-map step."""
         base = self._sky_display(layer)
         x0, x1, y0, y1 = layer.extent
         dx, dy = self.sky.dx + layer.dx, self.sky.dy + layer.dy
+        view = self._sky_view()
+        key = (id(base), float(layer.brightness), float(layer.contrast), tuple(layer.extent),
+               float(dx), float(dy), repr(view))
+        cache = self.__dict__.setdefault('_sky_pixels_cache', {})
+        hit = cache.get(layer.id)
+        if hit is not None and hit[0] == key:
+            return hit[1]
         if layer.is_rgb:
-            arr = hcsky.apply_bc(base, layer.brightness, layer.contrast)
+            rgb = hcsky.apply_bc(base, layer.brightness, layer.contrast)
+            bad = ~np.isfinite(rgb).all(axis=-1)
+            arr = np.empty(rgb.shape[:2] + (4,), np.uint8)
+            arr[..., :3] = np.round(np.nan_to_num(rgb) * 255.0)
+            arr[..., 3] = np.where(bad, 0, 255)
             clim = (0.0, 1.0)
         else:
             arr, clim = base, hcsky.bc_clim(layer.brightness, layer.contrast)
-        arr, ext = hcsky.view_image(arr, (x0 + dx, x1 + dx, y0 + dy, y1 + dy), self._sky_view())
-        return arr, ext, clim
+        arr, ext = hcsky.view_image(arr, (x0 + dx, x1 + dx, y0 + dy, y1 + dy), view)
+        out = (np.ascontiguousarray(arr), ext, clim)
+        cache[layer.id] = (key, out)
+        return out
 
     def _sky_apply_bc(self, layer):
         """Update one drawn layer after a brightness/contrast change — no re-render."""
@@ -3771,7 +4335,7 @@ class ViewerWindow(QMainWindow):
         self.sky.cube.opacity = 1.0
         self.sky.cube.visible = True
         self._sky_selected = 'cube'
-        self.__dict__.pop('_sky_display_cache', None)
+        self.__dict__.pop('_sky_display_cache', None); self.__dict__.pop('_sky_pixels_cache', None)
         self._render_sky_layers()
         if hasattr(self, '_cube_opacity_lbl'):
             self._cube_opacity_lbl.setVisible(False)
@@ -3893,15 +4457,17 @@ class ViewerWindow(QMainWindow):
         if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
             self._sky_status('Load a cube first.')
             return
+        if self._sky_show_page('archive_browser'):
+            return
         existing = getattr(self, '_archive_dlg', None)
-        if existing is not None and existing.isVisible():
+        if existing is not None and existing.isVisible() and existing.isWindow():
             existing.raise_()
             return
         dlg = QDialog(self)
         dlg.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint | Qt.CustomizeWindowHint |
                            Qt.WindowTitleHint | Qt.WindowCloseButtonHint)
         dlg.setModal(False)
-        dlg.setWindowTitle('Archive images of this field')
+        dlg.setWindowTitle('Archival images of this target')
         dlg.resize(ui_px(900), ui_px(580))
         lay = QVBoxLayout(dlg)
 
@@ -3965,10 +4531,19 @@ class ViewerWindow(QMainWindow):
             for c in range(tree.columnCount()):
                 it.setForeground(c, QtGui.QBrush(QtGui.QColor(colour)))
 
+        hidden = {}                    # (archive, survey) -> rows left out (they are HiPS surveys)
+
         def add_rows(images):
+            """Add the pointed observations; return how many were added."""
             tree.setSortingEnabled(False)
             have = {l.source.get('id') for l in self.sky.sky_layers() if l.kind == 'image'}
+            kept = 0
             for img in images:
+                dup = hcarch.survey_duplicate(img)
+                if dup is not None:    # already in "Browse all surveys covering this field"
+                    hidden[(img.archive, dup)] = hidden.get((img.archive, dup), 0) + 1
+                    continue
+                kept += 1
                 num = lambda v: float(v) if np.isfinite(v) else float('inf')
                 size = ('partial' if img.how == 'range' else 'cutout' if img.how in ('hla', 'ps1')
                         else f'{img.size_mb:.1f} MB' if np.isfinite(img.size_mb) else '?')
@@ -3988,6 +4563,7 @@ class ViewerWindow(QMainWindow):
                     mark(it, img, 'added')
             tree.setSortingEnabled(True)
             apply_filter()
+            return kept
 
         def apply_filter(_t=None):
             toks = filt.text().lower().split()
@@ -4005,8 +4581,14 @@ class ViewerWindow(QMainWindow):
             if not searching:
                 again.setEnabled(True)
                 bad = [k for k, b in boxes.items() if b.text().endswith('✗')]
+                per = {}
+                for (_a, k), n in hidden.items():
+                    per[k] = per.get(k, 0) + n
+                skipped = ', '.join(f'{k} ({n})' for k, n in sorted(per.items()))
                 plbl.setText(f'{len(items)} images cover this field. Double-click to add; click a column '
                              f'header to sort.'
+                             + (f'  Survey images left out — they are under "Browse all surveys": '
+                                f'{skipped}.' if skipped else '')
                              + (f'  No answer from {", ".join(bad)} — try "Search again".' if bad else ''))
 
         def search(names):
@@ -4015,7 +4597,7 @@ class ViewerWindow(QMainWindow):
                 searching.add(name)
                 boxes[name].setText(f'{name} ⏳')
                 self._sky_run(lambda f=hcarch.ARCHIVES[name]: f(*cone),
-                              lambda r, n=name: (add_rows(r), finished(n, len(r))),
+                              lambda r, n=name: finished(n, add_rows(r)),
                               lambda m, n=name: finished(n, None, m))
 
         def search_again():
@@ -4024,6 +4606,8 @@ class ViewerWindow(QMainWindow):
             for it, img in [p for p in items if p[1].archive in names]:
                 tree.takeTopLevelItem(tree.indexOfTopLevelItem(it))
                 items.remove((it, img))
+            for k in [k for k in hidden if k[0] in names]:   # recounted from the fresh answers
+                del hidden[k]
             search(names)
         again.clicked.connect(search_again)
 
@@ -4100,10 +4684,86 @@ class ViewerWindow(QMainWindow):
             plbl.setText(f'Cannot read the cube WCS: {e}')
             cone = None
         self._archive_dlg = dlg
-        dlg.show()
-        dlg.raise_()
+        if not self._sky_embed_browser('archive_browser', dlg, 'Archival images of this target'):
+            dlg.show()
+            dlg.raise_()
         if cone is not None:
             search(list(boxes))
+
+    def _sky_cube_token(self):
+        return getattr(self, 'fits_path', None), id(FITS_DATA)
+
+    def _sky_stack_alive(self):
+        st = getattr(self, '_sky_stack', None)
+        if st is None or not self.tool_host.is_open('sky'):
+            return None
+        try:
+            st.count()
+        except RuntimeError:                 # the panel was closed and deleted
+            self._sky_stack = None
+            return None
+        return st
+
+    def _sky_show_page(self, key):
+        """Bring an existing browser page of the Sky Layers panel to the front.
+
+        False when there is none, or when it was built for another cube (it is
+        then discarded so the caller rebuilds it)."""
+        st = self._sky_stack_alive()
+        pages = getattr(self, '_sky_pages', {})
+        if st is None or key not in pages:
+            return False
+        page, dlg, token = pages[key]
+        if token != self._sky_cube_token():
+            pages.pop(key, None)
+            try:
+                dlg.finished.disconnect()
+            except Exception:
+                pass
+            dlg.reject()                     # its own clean-up (e.g. stop counting)
+            st.removeWidget(page)
+            page.deleteLater()
+            return False
+        st.setCurrentWidget(page)
+        self.tool_host.bring_front('sky')
+        return True
+
+    def _sky_embed_browser(self, key, dlg, title):
+        """Show a browser as a page of the Sky Layers panel, under a
+        '← Back to Sky Layers' button. The page stays alive when the user goes
+        back (searches and counts keep running; reopening shows it again); the
+        browser's own Close button also goes back. Returns False when the Sky
+        Layers panel is not open, so the caller shows a window as before."""
+        st = self._sky_stack_alive()
+        if st is None:
+            return False
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        head = QHBoxLayout()
+        back = QPushButton('←  Back to Sky Layers')
+        back.setFixedHeight(ui_px(26))
+        back.setStyleSheet(self._SKY_BTN_QSS)
+        head.addWidget(back)
+        head.addWidget(QLabel(f'<b>{title}</b>'), 1)
+        v.addLayout(head)
+        dlg.setWindowFlags(Qt.Widget)
+        v.addWidget(dlg, 1)
+        dlg.setVisible(True)
+        st.addWidget(page)
+        st.setCurrentWidget(page)
+        self._sky_pages[key] = (page, dlg, self._sky_cube_token())
+
+        def _back(*_):
+            try:
+                st.setCurrentIndex(0)
+                dlg.setVisible(True)         # Close hid it; keep the page usable
+            except RuntimeError:
+                pass
+        back.clicked.connect(_back)
+        dlg.finished.connect(_back)
+        self.tool_host.bring_front('sky')
+        return True
 
     def _sky_cube_cone(self):
         """(ra, dec, radius_deg) of the circle around the cube's field."""
@@ -4115,7 +4775,9 @@ class ViewerWindow(QMainWindow):
         return float(c.icrs.ra.deg), float(c.icrs.dec.deg), max(r, 1.0 / 3600)
 
     # ── catalogs (markers, hover, table) ─────────────────────────────────────
-    _SKY_MARKERS = {'Circle': 'o', 'Square': 's', 'Diamond': 'D', 'Star': '*', 'Triangle up': '^',
+    # No 'Square': on the cube a square marker is indistinguishable from the
+    # spaxel cursor. Layers saved with one are drawn as circles.
+    _SKY_MARKERS = {'Circle': 'o', 'Diamond': 'D', 'Star': '*', 'Triangle up': '^',
                     'Triangle down': 'v', 'Pentagon': 'p', 'Hexagon': 'h', 'Plus': 'P', 'Cross': 'X'}
 
     def _sky_catalog_xy(self, layer):
@@ -4124,6 +4786,8 @@ class ViewerWindow(QMainWindow):
                                  layer.y + self.sky.dy + layer.dy, self._sky_view())
 
     def _sky_draw_catalog(self, ax, layer, z):
+        if layer.marker in ('s', 'square'):        # old sessions: see _SKY_MARKERS
+            layer.marker = 'o'
         x, y = self._sky_catalog_xy(layer)
         art = ax.scatter(x, y, s=layer.size ** 2, marker=layer.marker, facecolors='none',
                          edgecolors=layer.color, linewidths=1.3, alpha=float(layer.opacity), zorder=z)
@@ -4266,8 +4930,11 @@ class ViewerWindow(QMainWindow):
             csv_btn.clicked.connect(lambda: self._export_catalog_csv(self.sky.get(ui['layer'])))
             dlg.finished.connect(lambda _r: self._sky_set_ring())
         self._fill_catalog_table((layer or self.sky.get(getattr(self, '_sky_selected', None)) or cats[-1]).id, row)
-        ui['dlg'].show()
-        ui['dlg'].raise_()
+        if not self.tool_host.is_open('catalog'):     # _fill may have closed it
+            if ui['layer'] is not None:
+                self.tool_host.adopt('catalog', ui['dlg'], 'Catalog sources')
+        else:
+            self.tool_host.bring_front('catalog')
 
     def _fill_catalog_table(self, layer_id, row=None):
         """(Re)build the table window for one catalog and select `row`."""
@@ -4341,8 +5008,10 @@ class ViewerWindow(QMainWindow):
         if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
             self._sky_status('Load a cube first.')
             return
+        if self._sky_show_page('catalog_browser'):
+            return
         existing = getattr(self, '_catalog_dlg', None)
-        if existing is not None and existing.isVisible():
+        if existing is not None and existing.isVisible() and existing.isWindow():
             existing.raise_()
             return
         dlg = QDialog(self)
@@ -4363,7 +5032,10 @@ class ViewerWindow(QMainWindow):
         top.addWidget(wide)
         lay.addLayout(top)
         tree = QtWidgets.QTreeWidget()
-        tree.setHeaderLabels(['Catalog', 'Band', 'Sources on the sky', 'Popularity', 'In this field'])
+        tree.setHeaderLabels(['Catalog', 'Band', 'Sources on the sky', 'Popularity', 'In cube FOV'])
+        tree.headerItem().setToolTip(4, 'Sources of this catalog inside the cube\'s field of view '
+                                        '(the same area Add draws), counted in the background for '
+                                        'every catalog so the list can be sorted by it.')
         tree.setRootIsDecorated(False)
         tree.setUniformRowHeights(True)
         tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
@@ -4377,6 +5049,9 @@ class ViewerWindow(QMainWindow):
         info = QLabel('Loading the full list of tables…')
         info.setWordWrap(True)
         lay.addWidget(info)
+        count_lbl = QLabel('')
+        count_lbl.setStyleSheet('color:#94a3b8;')
+        lay.addWidget(count_lbl)
         bottom = QHBoxLayout()
         bottom.addStretch()
         add_btn = QPushButton('Add selected')
@@ -4388,6 +5063,102 @@ class ViewerWindow(QMainWindow):
         bottom.addWidget(close_btn)
         lay.addLayout(bottom)
         items = []                                  # [(tree item, Catalog)]
+        added_ids = set()                           # catalogs drawn as layers (✓)
+
+        # ── live counts: sources of every catalog inside the cube FOV ─────
+        # Counted in a thread pool off the GUI thread and cached per field, so
+        # the "In cube FOV" column fills in for the whole list and sorts.
+        # VizieR answers in a few seconds per table; 8 at a time is polite.
+        import concurrent.futures as _cf
+        _ny, _nx = int(FITS_DATA.shape[-2]), int(FITS_DATA.shape[-1])
+        _hdr = FITS_HEADER.copy()
+        relay = _Relay(dlg)
+        cstate = {'gen': 0, 'pool': None, 'key': None, 'cache': {},
+                  'todo': 0, 'done': 0, 'unsaved': 0}
+
+        def _count_reset():
+            if cstate['pool'] is not None:
+                cstate['pool'].shutdown(wait=False, cancel_futures=True)
+            cstate['gen'] += 1
+            cstate['pool'] = _cf.ThreadPoolExecutor(max_workers=8)
+            cstate['todo'] = cstate['done'] = 0
+            try:
+                cstate['key'] = hccat.field_key(_hdr, _nx, _ny, wide.isChecked())
+                cstate['cache'] = hccat.load_counts(cstate['key'])
+            except Exception:
+                cstate['key'], cstate['cache'] = None, {}
+
+        def show_count(it, c, n, trunc):
+            if c.id in added_ids:
+                return                               # the ✓ of the drawn layer wins
+            if n is None:
+                mark(it, '✗', '#f87171', -1, 'No catalog service answered for this table.')
+            elif n == 0:
+                mark(it, '0', '#94a3b8', 0)
+            else:
+                mark(it, f'{n:,}' + ('+' if trunc else ''), '#e2e8f0', n,
+                     f'{n:,} sources inside the cube FOV'
+                     + (f' (query capped at {hccat.MAX_ROWS:,} rows)' if trunc else ''))
+
+        def _progress():
+            if cstate['todo'] and cstate['done'] < cstate['todo']:
+                count_lbl.setText(f'Counting sources in the cube FOV: {cstate["done"]} of '
+                                  f'{cstate["todo"]} catalogs… (sort by "In cube FOV" any time)')
+            elif cstate['todo']:
+                count_lbl.setText(f'Counted sources in the cube FOV for {cstate["todo"]} catalogs.')
+            if cstate['key'] and (cstate['unsaved'] >= 25 or cstate['done'] >= cstate['todo']):
+                hccat.save_counts(cstate['key'], cstate['cache'])
+                cstate['unsaved'] = 0
+
+        def _got(msg):
+            gen, it, c, n, trunc = msg
+            if gen != cstate['gen']:
+                return                               # superseded (e.g. FOV toggle)
+            cstate['done'] += 1
+            if n is not None:
+                cstate['cache'][c.id] = [n, trunc]
+                cstate['unsaved'] += 1
+            try:
+                show_count(it, c, n, trunc)
+                _progress()
+            except RuntimeError:
+                pass
+        relay.got.connect(_got)
+
+        def count(pairs):
+            gen = cstate['gen']
+            for it, c in pairs:
+                hit = cstate['cache'].get(c.id)
+                if hit is not None:
+                    show_count(it, c, int(hit[0]), bool(hit[1]))
+                    continue
+                if c.id not in added_ids:
+                    mark(it, '…', '#64748b', -0.5, 'Counting…')
+                cstate['todo'] += 1
+
+                def job(it=it, c=c, gen=gen, w=wide.isChecked()):
+                    if gen != cstate['gen']:
+                        return
+                    try:
+                        n, trunc, _via = hccat.count_in_field(c, _hdr, _nx, _ny, w)
+                    except hccat.NoSources:
+                        n, trunc = 0, False
+                    except Exception:
+                        n, trunc = None, False
+                    relay.got.emit((gen, it, c, n, trunc))
+                cstate['pool'].submit(job)
+            _progress()
+
+        def _recount(*_):
+            _count_reset()
+            for it, c in items:
+                if c.id not in added_ids:
+                    mark(it, '', '#94a3b8', -2)
+            count(list(items))
+
+        _count_reset()
+        dlg.destroyed.connect(lambda *_: cstate['pool'] and cstate['pool'].shutdown(
+            wait=False, cancel_futures=True))
 
         def add_rows(cats, preset):
             have = {l.source.get('id'): len(l) for l in self.sky.layers if l.kind == 'catalog'}
@@ -4405,8 +5176,10 @@ class ViewerWindow(QMainWindow):
                 items.append((it, c))
                 if c.id in have:
                     mark(it, f'✓ {have[c.id]}', '#4ade80', have[c.id])
+                    added_ids.add(c.id)
             tree.setSortingEnabled(True)
             apply_filter()
+            count([(it, c) for it, c in items[-len(cats):]] if cats else [])
 
         def mark(it, text, colour, key=-1.0, tip=''):
             it.setText(4, text)
@@ -4423,6 +5196,7 @@ class ViewerWindow(QMainWindow):
 
         def failed(it, c, msg):
             if 'NoSources' in msg:
+                added_ids.discard(c.id)
                 mark(it, '0', '#94a3b8', 0, msg.partition(': ')[2])
                 info.setText(f'{c.title}: {msg.partition(": ")[2]}.')
             else:
@@ -4430,6 +5204,7 @@ class ViewerWindow(QMainWindow):
                 info.setText(f'{c.title}: {msg}')
 
         def added(it, c, layer):
+            added_ids.add(c.id)
             mark(it, f'✓ {len(layer)}', '#4ade80', len(layer))
             info.setText(f'✓ {c.title}: {len(layer)} source{"s" if len(layer) != 1 else ""} drawn. Hover a marker for a '
                          'summary, click it for the full entry.')
@@ -4447,10 +5222,12 @@ class ViewerWindow(QMainWindow):
         add_btn.clicked.connect(lambda: add(selected()))
         tree.itemDoubleClicked.connect(lambda it, _c: add([p for p in items if p[0] is it]))
 
+        wide.toggled.connect(_recount)
         add_rows(hccat.PRESETS, True)
         self._catalog_dlg = dlg
-        dlg.show()
-        dlg.raise_()
+        if not self._sky_embed_browser('catalog_browser', dlg, 'Catalog sources in this field'):
+            dlg.show()
+            dlg.raise_()
 
         def listed(cats):
             add_rows(cats, False)
@@ -4473,8 +5250,10 @@ class ViewerWindow(QMainWindow):
         if FITS_DATA is None or FITS_HEADER is None or getattr(FITS_DATA, 'ndim', 0) != 3:
             self._sky_status('Load a cube first.')
             return
+        if self._sky_show_page('survey_browser'):
+            return
         existing = getattr(self, '_survey_dlg', None)
-        if existing is not None and existing.isVisible():
+        if existing is not None and existing.isVisible() and existing.isWindow():
             existing.raise_()
             return
         dlg = QDialog(self)
@@ -4752,15 +5531,14 @@ class ViewerWindow(QMainWindow):
             self._sky_run(lambda: hcsky.discover_surveys(ra, dec, r), got,
                           lambda m: status.setText(f'Survey search failed: {m}'))
         self._survey_dlg = dlg
-        dlg.show()
-        dlg.raise_()
+        if not self._sky_embed_browser('survey_browser', dlg, 'Surveys covering this field'):
+            dlg.show()
+            dlg.raise_()
 
     # ── the floating Sky Layers window ──────────────────────────────────────
     def _show_bkg_image_dialog(self):
         """Open the modeless Sky Layers window (Cube → Background Image…, 🌌 Bkg)."""
-        existing = getattr(self, '_sky_dlg', None)
-        if existing is not None and existing.isVisible():
-            existing.raise_()
+        if self.tool_host.bring_front('sky'):
             self._sky_refresh_rows()
             return
         dialog = QDialog(self)
@@ -4771,7 +5549,18 @@ class ViewerWindow(QMainWindow):
         dialog.setAttribute(Qt.WA_ShowWithoutActivating, True)
         dialog.setWindowTitle('Sky Layers')
         dialog.setMinimumWidth(ui_px(440))
-        layout = QVBoxLayout(dialog)
+        # The panel is a stack of pages: this base page, plus the survey /
+        # archive / catalog browsers, which open IN the panel with a Back
+        # button (see _sky_embed_browser) rather than as separate windows.
+        outer = QVBoxLayout(dialog)
+        outer.setContentsMargins(0, 0, 0, 0)
+        sky_stack = QtWidgets.QStackedWidget()
+        outer.addWidget(sky_stack)
+        base_page = QWidget()
+        sky_stack.addWidget(base_page)
+        self._sky_stack = sky_stack
+        self._sky_pages = {}
+        layout = QVBoxLayout(base_page)
         layout.setSpacing(6)
         if not hasattr(self, '_sky_selected'):
             self._sky_selected = 'cube'
@@ -4801,8 +5590,10 @@ class ViewerWindow(QMainWindow):
         layout.addWidget(survey_btn)
         more = QHBoxLayout()
         for _t, _tip, _fn in (
-                ('🛰  Archive images of this target…', 'Individual observations from MAST (HST, JWST…), ESO, '
-                 'IRSA, Chandra and HEASARC', self._show_archive_browser),
+                ('🛰  Archival images of this target', 'Pointed observations from MAST (HST, JWST…), ESO, '
+                 'IRSA, Chandra and HEASARC.\nSky-survey images (Pan-STARRS, 2MASS, WISE, Planck …) '
+                 'are left out: they are under "Browse all surveys covering this field".',
+                 self._show_archive_browser),
                 ('📂  Local FITS…', 'A FITS image on your disk, lined up with the cube by its sky coordinates',
                  self._add_local_fits)):
             b = QPushButton(_t)
@@ -4810,7 +5601,7 @@ class ViewerWindow(QMainWindow):
             b.setStyleSheet(self._SKY_BTN_QSS)
             b.setToolTip(_tip)
             b.clicked.connect(lambda _c=False, f=_fn: f())
-            more.addWidget(b, 2 if 'Archive' in _t else 1)
+            more.addWidget(b, 2 if 'Archiv' in _t else 1)
         layout.addLayout(more)
         cat_btn = QPushButton('✴  Catalog sources in this field…')
         cat_btn.setFixedHeight(ui_px(28))
@@ -5074,13 +5865,12 @@ class ViewerWindow(QMainWindow):
         self._sky_dlg = dialog
         self._sky_refresh_rows()
         dialog.setMinimumWidth(max(ui_px(440), layout.minimumSize().width()))
-        dialog.show()
-        dialog.raise_()
+        self.tool_host.adopt('sky', dialog, 'Sky Layers')
 
     def _sky_refresh_rows(self):
         """Rebuild the layer rows (top of the stack first) and the property panel."""
         table = getattr(self, '_cat_table', None)
-        if table is not None and table['dlg'].isVisible():
+        if table is not None and self.tool_host.is_open('catalog'):
             self._fill_catalog_table(table['layer'])
         lay = getattr(self, '_sky_rows_layout', None)
         dlg = getattr(self, '_sky_dlg', None)
@@ -5177,7 +5967,7 @@ class ViewerWindow(QMainWindow):
 
     def _sky_remove(self, layer_id):
         self.sky.remove(layer_id)
-        self.__dict__.get('_sky_display_cache', {}).pop(layer_id, None)
+        self.__dict__.get('_sky_display_cache', {}).pop(layer_id, None); self.__dict__.get('_sky_pixels_cache', {}).pop(layer_id, None)
         if not self.sky.sky_layers():
             self._clear_bkg_image()      # also restores full cube opacity
             return
@@ -5860,6 +6650,14 @@ class ViewerWindow(QMainWindow):
         global wavelengths
         self.WLscalefactor = text_box.text()
         wavelengths = wavelengths * np.float64(self.WLscalefactor)
+        _new = wave_unit_after_scale(WAVE_UNIT, self.WLscalefactor)
+        if _new is not None:
+            if _new != WAVE_UNIT:
+                print(f'Spectral unit: {wave_label()} x {self.WLscalefactor} -> {wave_label(_new)}')
+            set_wave_unit(_new)
+        elif float(self.WLscalefactor) != 1:
+            print(f'Warning: {wave_label()} x {self.WLscalefactor} is not Å, nm or µm - '
+                  f'labels still say {wave_label()}.')
         invalidate_snr_cache('wavelength axis rescaled')
         text_box.hide()
 
@@ -6042,6 +6840,9 @@ class ViewerWindow(QMainWindow):
                 self.is_3d_cube = False
                 self.column_names = []
                 self.has_explicit_wavelengths = False
+                self._tab_wavelengths = None
+                self._source_coords = None   # target RA/Dec belongs to the cube
+                set_wave_unit('A')
 
                 if chosen is not None:
                     ext = chosen['ext']
@@ -6055,6 +6856,23 @@ class ViewerWindow(QMainWindow):
                     if ext != 0 and chosen['kind'] != 'bintable':
                         self._load_progress(28, 'Merging the primary header…')
                         header = _inherit_primary_cards(header, hdul[0].header)
+                    # Spitzer IRS (CUBISM/SIMLA) cubes tabulate the spectral
+                    # axis in a table extension (CTYPE3 = 'WAVE-TAB'): resolve
+                    # it into a plain linear axis before anything reads CRVAL3.
+                    # Spitzer IRS cubes also carry the raw frames' SIP cards,
+                    # which a 3-D WCS cannot take.
+                    if chosen['kind'] == 'cube':
+                        try:
+                            header, self._tab_wavelengths, _notes = \
+                                hct.normalise_cube_header(header, hdul)
+                            for _n in _notes:
+                                print(f'Cube header: {_n}')
+                        except Exception as e:
+                            print(f'Warning: could not normalise the cube header ({e}).')
+                        set_wave_unit(wave_unit_from_header(header, 3))
+                        print(f'Spectral unit: {wave_unit_name()}')
+                    elif chosen['kind'] == '1d':
+                        set_wave_unit(wave_unit_from_header(header, 1))
                     self.fits_header = header
                     self.fits_data = data
                     self.fits_ext = ext
@@ -6302,7 +7120,20 @@ class ViewerWindow(QMainWindow):
             return
         if not file_path.endswith('.hcsession'):
             file_path += '.hcsession'
+        try:
+            self.save_session_to(file_path)
+        except Exception as e:
+            QMessageBox.critical(self, 'Save Session', f'Failed to save session:\n{e}')
+            return
+        QMessageBox.information(self, 'Save Session',
+                               f'Session saved to:\n{os.path.basename(file_path)}')
 
+    def save_session_to(self, file_path):
+        """Write the session to `file_path` (no dialogs; raises on failure).
+        The File menu's Save Session and the agent's save_session tool both
+        come through here."""
+        global df_obs, df, df_cont, df_fit, fit_results, snr_map, snr_value, wavelengths
+        global base_df_cont, base_df, spaxel_overrides, df_stellar, STELLAR_CACHE
         # Cube display state
         cube = {
             'zoom_level': getattr(self, '_cube_zoom_level', 1.0),
@@ -6380,15 +7211,10 @@ class ViewerWindow(QMainWindow):
                                    'sources': list(SELFSKY_RESULT.mask_sources)}
                                   if selfsky_active() else None),
         }
-        try:
-            with open(file_path, 'wb') as f:
-                pickle.dump(session, f, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception as e:
-            QMessageBox.critical(self, 'Save Session', f'Failed to save session:\n{e}')
-            return
+        with open(file_path, 'wb') as f:
+            pickle.dump(session, f, protocol=pickle.HIGHEST_PROTOCOL)
         print(f'Session saved: {file_path}')
-        QMessageBox.information(self, 'Save Session',
-                               f'Session saved to:\n{os.path.basename(file_path)}')
+        return file_path
 
     def load_session(self):
         """Restore a previously saved .hcsession: reopen the cube, restore all
@@ -6533,7 +7359,7 @@ class ViewerWindow(QMainWindow):
             self.toggle_fit_params_dock()       # creates and leaves it open
         elif not self.fit_params_dock.isVisible():
             self.fit_params_dock.show()
-            self.open_fit_params_button.setText("▲  Fit Parameters")
+            self.open_fit_params_button.setText("▼  Workbench · Fit Parameters")
 
         # 3b) Display a spectrum so spectrum_ax exists before the fit overlays
         #     are drawn (rebuild_plot plots onto spectrum_ax). On a fresh
@@ -6593,7 +7419,7 @@ class ViewerWindow(QMainWindow):
             self.sky = hcsky.LayerStack.from_session(session['sky_layers'])
         else:
             self.sky = hcsky.LayerStack.from_legacy_background(session.get('bkg'))
-        self.__dict__.pop('_sky_display_cache', None)
+        self.__dict__.pop('_sky_display_cache', None); self.__dict__.pop('_sky_pixels_cache', None)
         self._sky_selected = 'cube'
         if hasattr(self, 'cube_opacity_slider'):
             self.cube_opacity_slider.blockSignals(True)
@@ -6830,7 +7656,7 @@ class ViewerWindow(QMainWindow):
         # empty (a session restore installs its own stack after this load).
         self.sky = hcsky.LayerStack()
         self._sky_artists = []
-        self.__dict__.pop('_sky_display_cache', None)
+        self.__dict__.pop('_sky_display_cache', None); self.__dict__.pop('_sky_pixels_cache', None)
         self._sky_selected = 'cube'
         self._sky_refresh_rows()
         self._sync_mask_hud()
@@ -6850,7 +7676,10 @@ class ViewerWindow(QMainWindow):
         # indices rather than failing the load.
         spectral_sampling = FITS_HEADER.get('CDELT3', FITS_HEADER.get('CD3_3', 1))
         crval3 = FITS_HEADER.get('CRVAL3')
-        if crval3 is None:
+        tab_wl = getattr(self, '_tab_wavelengths', None)
+        if tab_wl is not None and len(tab_wl) == FITS_DATA.shape[0]:
+            wavelengths = np.asarray(tab_wl, dtype=float)
+        elif crval3 is None:
             print('Warning: no CRVAL3 in this extension - using channel indices '
                   'for the spectral axis.')
             wavelengths = np.arange(FITS_DATA.shape[0])
@@ -6928,6 +7757,8 @@ class ViewerWindow(QMainWindow):
             name_edit = QLineEdit(current_name)
             name_edit.setPlaceholderText('e.g. NGC 1068')
             layout.addWidget(name_edit)
+            coords_box = SourceCoordsBox(self, dialog)
+            layout.addWidget(coords_box)
             resolve_name_btn  = QPushButton('Resolve name  (NED)')
             resolve_coord_btn = QPushButton('Resolve coordinates  (NED)')
             layout.addWidget(resolve_name_btn)
@@ -6972,24 +7803,7 @@ class ViewerWindow(QMainWindow):
                     status.setText(f'NED query failed: {e}')
 
             def _by_coords():
-                try:
-                    ra  = float(FITS_HEADER.get('CRVAL1', ''))
-                    dec = float(FITS_HEADER.get('CRVAL2', ''))
-                except: status.setText('Could not read RA/Dec from FITS header.'); return
-                status.setText(f'Querying NED at RA={ra:.4f}, Dec={dec:.4f}...'); dialog.repaint()
-                try:
-                    from astroquery.ipac.ned import Ned
-                    import astropy.units as u
-                    from astropy.coordinates import SkyCoord
-                    coord = SkyCoord(ra=ra, dec=dec, unit='deg')
-                    r = Ned.query_region(coord, radius=0.5 * u.arcmin)
-                    if len(r) == 0: raise ValueError('No objects found')
-                    ned_name = str(r['Object Name'][0])
-                    ned_z    = float(r['Redshift'][0])
-                    _apply(ned_name, ned_z)
-                    status.setText(f'✓  z = {ned_z:.6f}   (NED matched: {ned_name})')
-                except Exception as e:
-                    status.setText(f'NED query failed: {e}')
+                resolve_coords_with_ned(coords_box, status, dialog, _apply)
 
             def _commit():
                 df_obs.loc[0, 'sourcename'] = name_edit.text().strip()
@@ -7245,7 +8059,7 @@ class ViewerWindow(QMainWindow):
             self.resid_ax.set_visible(True)
             self.spectrum_ax.tick_params(labelbottom=False)
             self.spectrum_ax.set_xlabel("")
-            self.resid_ax.set_xlabel("Wavelength [Å]")
+            self.resid_ax.set_xlabel(f"Wavelength [{wave_label()}]")
 
             def place(l, b, r, t):
                 h = t - b
@@ -7257,7 +8071,7 @@ class ViewerWindow(QMainWindow):
             if self.resid_ax is not None:
                 self.resid_ax.set_visible(False)
             self.spectrum_ax.tick_params(labelbottom=True)
-            self.spectrum_ax.set_xlabel("Wavelength [Å]")
+            self.spectrum_ax.set_xlabel(f"Wavelength [{wave_label()}]")
 
             def place(l, b, r, t):
                 self.spectrum_ax.set_position([l, b, r - l, t - b])
@@ -7444,7 +8258,7 @@ class ViewerWindow(QMainWindow):
                         continue
                     lsub = menu.addMenu(f"{lname}  (R{rid + 1})")
                     for _plbl, _pkey in (('Amplitude', 'Amp_fit'),
-                                         ('Centroid [Å]', 'Centroid_fit'),
+                                         (f'Centroid [{wave_label()}]', 'Centroid_fit'),
                                          ('Velocity [km/s]', 'v_fit'),
                                          ('Dispersion σ [km/s]', 'Sigma_fit')):
                         pa = lsub.addAction(_plbl)
@@ -7826,7 +8640,8 @@ class ViewerWindow(QMainWindow):
             result = line_map
             print(f"Channel map: {n_line} channels [{wav0:.2f} – {wav1:.2f}]")
 
-        self._cbar_label = f'Channel [{wav0:.1f}–{wav1:.1f} Å]'
+        _d = max(1, wave_decimals() - 1)
+        self._cbar_label = f'Channel [{wav0:.{_d}f}–{wav1:.{_d}f} {wave_label()}]'
         self.draw_image(result, cmap, scale)
 
     def _toggle_spaxel_lock(self):
@@ -8776,7 +9591,7 @@ class ViewerWindow(QMainWindow):
         _ion, _rest_wav = _identify_line(self.gaussian_x0, _z)
         # Build base name: ion + rest wavelength subscript
         if _ion and np.isfinite(_rest_wav):
-            _base_name = f'{_ion}_{int(round(_rest_wav))}'
+            _base_name = line_name_for(_ion, _rest_wav)
         elif _ion:
             _base_name = _ion
         else:
@@ -9068,7 +9883,7 @@ class ViewerWindow(QMainWindow):
             else:
                 if len(region) == 0:
                     return  # no fit data for this spaxel/region (e.g. below SNR cut)
-                _pfx = "cont_region" + str(region_ID + 1) + "_"
+                _pfx = fit_row_cont_prefix(region.iloc[0], region_ID, df_cont)
                 self.x1 = np.float64(region.iloc[0][_pfx + "x_start"].item())
                 self.x2 = np.float64(region.iloc[0][_pfx + "x_end"].item())
                 x_vals = np.linspace(self.x1, self.x2, 1000)
@@ -9167,6 +9982,15 @@ class ViewerWindow(QMainWindow):
 
     def draw_image(self, data, cmap, scale, from_fits=False):
         """Generates and displays the white-light image in the left panel."""
+        # Which fit-parameter map (region, 'LineID~column') is on screen; None
+        # for anything else. A rotate/flip redraw re-enters with the same field.
+        if not getattr(self, '_applying_transform', False):
+            shown = getattr(self, '_drawing_param_map', None)
+            if shown != getattr(self, '_shown_param_map', None):
+                self._shown_param_map = shown
+                fp = getattr(self, 'fit_params_window', None)
+                if fp is not None and hasattr(fp, 'sync_map_buttons'):
+                    fp.sync_map_buttons()
         self._last_cmap  = cmap
         self._last_scale = scale
         if from_fits:
@@ -9266,6 +10090,9 @@ class ViewerWindow(QMainWindow):
         # doesn't snap the zoom back to 100%. Only restore when the new image
         # has the same dimensions — a fresh load or a 90° rotation changes the
         # shape and should reset to the default fit.
+        if not from_fits and self._cube_update_in_place(image, cmap, vmin, vmax):
+            return
+
         prev_xlim = prev_ylim = prev_shape = None
         if getattr(self, 'ax', None) is not None and self.ax.images:
             _cube_prev = getattr(self, '_cube_artist', None)
@@ -9371,8 +10198,45 @@ class ViewerWindow(QMainWindow):
         if getattr(self, '_prior_overlay_on', False):
             self._draw_prior_overlay(redraw=False)
 
+        self._drawn_cbar_label = getattr(self, '_cbar_label', None)
         self._refresh_cube_hud()
         self.canvas.draw()
+
+    def _cube_update_in_place(self, image, cmap, vmin, vmax):
+        """Swap the pixels of the cube image already on screen, when the new
+        field has the same shape — a channel-map step, a scale/stretch change.
+
+        The full redraw clears the figure and rebuilds the axes, colorbar, markers
+        and every sky layer (each re-composited at up to 3000 px a side): ~0.3 s
+        a step with a large sky layer, all for an unchanged background. Here only
+        the cube image, its colorbar and the readout change, and the redraw is
+        draw_idle, so a fast back-and-forth drag coalesces into a few redraws
+        instead of queueing one per mouse event. Returns False (→ full redraw)
+        whenever anything else would differ."""
+        art = getattr(self, '_cube_artist', None)
+        ax = getattr(self, 'ax', None)
+        cbar = getattr(self, 'cbar', None)
+        if (art is None or ax is None or art.axes is not ax or cbar is None
+                or getattr(art, 'get_array', None) is None
+                or art.get_array().shape[:2] != image.shape[:2]
+                or getattr(self, '_drawn_cbar_label', None) != getattr(self, '_cbar_label', None)
+                or getattr(self, 'red_rect', None) is None or self.red_rect.axes is not ax):
+            return False
+        try:
+            art.set_data(image)
+            if art.get_cmap().name != getattr(cmap, 'name', cmap):
+                art.set_cmap(cmap)
+            art.set_clim(vmin, vmax)
+            cbar.update_normal(art)
+            if getattr(self, 'spaxel_info_text', None) is not None:
+                self.spaxel_info_text.set_text(self._map_readout().rstrip('\n'))
+        except Exception as e:
+            print(f'In-place cube update failed ({type(e).__name__}: {e}); redrawing fully.')
+            return False
+        self._cube_bg = None             # the hover blit background is stale
+        self._refresh_cube_hud()
+        self.canvas.draw_idle()
+        return True
 
 
 
@@ -9538,14 +10402,21 @@ class ViewerWindow(QMainWindow):
 
 
     def _show_fit_dock(self):
-        """Ensure the Fit Parameters panel is initialized and visible in the right-column L-split."""
+        """Open the Workbench (if collapsed) with Fit Parameters in front."""
+        self._expand_workbench()
+        wb = getattr(self, 'workbench', None)
+        if wb is not None:
+            wb.show_pinned()
+
+    def _expand_workbench(self):
+        """Ensure the Workbench is initialized and visible in the right-column L-split."""
         if self.fit_params_dock is None:
             self._init_fit_params_dock()
         if not self.fit_params_dock.isVisible():
             self.fit_params_dock.show()
             rh = max(400, self.right_splitter.height() or self.height())
             self.right_splitter.setSizes([int(rh * 0.54), int(rh * 0.46)])
-            self.open_fit_params_button.setText("▲  Fit Parameters")
+            self.open_fit_params_button.setText("▼  Workbench · Fit Parameters")
 
     def _prompt_manual_stretch(self):
         """Prompt for custom vmin/vmax clip limits and activate 'manual' stretch."""
@@ -9965,7 +10836,7 @@ class ViewerWindow(QMainWindow):
                         continue
                     lsub = line_maps_sub.addMenu(f"{lname}  (Region {rid + 1})")
                     for _plbl, _pkey in (('Amplitude', 'Amp_fit'),
-                                         ('Centroid [Å]', 'Centroid_fit'),
+                                         (f'Centroid [{wave_label()}]', 'Centroid_fit'),
                                          ('Velocity [km/s]', 'v_fit'),
                                          ('Dispersion σ [km/s]', 'Sigma_fit')):
                         pa = QAction(_plbl, self)
@@ -10020,7 +10891,7 @@ class ViewerWindow(QMainWindow):
         view_menu = menu_bar.addMenu("View")
         self._menus['View'] = view_menu
         self._act_show_fit_dock = _act(
-            view_menu, "Show Fit Parameters Panel",
+            view_menu, "Show Workbench (Fit Parameters)",
             lambda _checked: self.toggle_fit_params_dock(), "Ctrl+J", checkable=True)
         self._act_show_bounds = _act(
             view_menu, "Show Parameter Bounds Columns",
@@ -10081,7 +10952,14 @@ class ViewerWindow(QMainWindow):
             self._act_radec_coords.blockSignals(False)
         view_menu.aboutToShow.connect(_sync_view_menu)
 
-        # ── 7. Help ──────────────────────────────────────────────────────────
+        # ── 7. Support (the Support Astronomer: AI agents via MCP) ────────────
+        support_menu = menu_bar.addMenu("Support")
+        self._menus['Support'] = support_menu
+        _act(support_menu, "Support Astronomer (experimental)…", self._show_support_panel)
+        _act(support_menu, "Agent Log", self._show_agent_log)
+        _act(support_menu, "Agent Server…", self._show_agent_server_dialog)
+
+        # ── 8. Help ──────────────────────────────────────────────────────────
         help_menu = menu_bar.addMenu("Help")
         self._menus['Help'] = help_menu
         _act(help_menu, "Keyboard & Mouse Shortcuts…", self._show_shortcuts_dialog)
@@ -10089,6 +10967,148 @@ class ViewerWindow(QMainWindow):
 
         self._load_local_extensions()
         return menu_bar
+
+    # ── Support Astronomer: the MCP server agents connect to ─────────────────
+    def start_agent_server(self):
+        """Start (once) the loopback MCP server agent CLIs drive HyperCube through;
+        returns the transport. See HyperCube_Agent_SPEC.md."""
+        tr = getattr(self, '_agent_transport', None)
+        if tr is not None and tr.running:
+            return tr
+        import HyperCube_AgentTools as hctools
+        self._agent_invoker = _GuiInvoker(self)
+        server = hcagent.McpServer(version=__version__, instructions=hctools.INSTRUCTIONS,
+                                   call_on_gui=self._agent_invoker)
+        hctools.register(server, self)
+        tr = hcagent.HttpTransport(server)
+        tr.start()
+        hcagent.write_connection_file(tr.url, tr.token)
+        self._agent_server, self._agent_transport = server, tr
+        try:                                   # Stage 4: banner, log, pause, watch speed
+            import HyperCube_AgentWatch as hcwatch
+            if getattr(self, '_agent_watch', None) is None:
+                self._agent_watch = hcwatch.AgentWatch(self)
+            self._agent_watch.attach(server)
+        except Exception as e:
+            print(f'Agent watch layer not available: {e}')
+        print(f'Agent server: {tr.url} ({len(server.tools)} tools)')
+        return tr
+
+    def _show_support_panel(self):
+        """The Support tab (Workbench): launcher for the user's agent CLI over a
+        real terminal, connected to this HyperCube (HyperCube_Agent_SPEC.md §3)."""
+        if self.tool_host.bring_front('support'):
+            return
+        try:
+            import HyperCube_Terminal as hcterm
+        except ImportError as e:              # no pty/termios (Windows)
+            QMessageBox.information(
+                self, 'Support Astronomer',
+                'The Support terminal needs a POSIX system (macOS or Linux): '
+                f'{e}.\n\nAgents can still connect from your own terminal: '
+                'Support → Agent Server…')
+            return
+
+        def run_bg(fn, on_done):
+            task = _BackgroundTask(fn, self)
+            tasks = self.__dict__.setdefault('_support_tasks', set())
+            tasks.add(task)
+            task.done.connect(on_done)
+            task.failed.connect(lambda m: on_done(None))
+            task.finished.connect(lambda t=task: (tasks.discard(t), t.deleteLater()))
+            task.start()
+        panel = hcterm.SupportPanel(self, run_bg=run_bg)
+        self._support_panel = panel
+        self.tool_host.adopt('support', panel, 'Support')
+
+    def _show_agent_log(self):
+        """Every agent step, with Undo / Export / Replay (starts the server: replay
+        runs through the same tools)."""
+        self.start_agent_server()
+        self._agent_watch.open_log()
+
+    def stop_agent_server(self):
+        tr = getattr(self, '_agent_transport', None)
+        if tr is None:
+            return
+        w = getattr(self, '_agent_watch', None)
+        if w is not None:
+            try:
+                w.detach()                     # releases a paused call first
+            except RuntimeError:
+                pass
+        try:
+            tr.stop()
+        finally:
+            hcagent.remove_connection_file()
+            self._agent_transport = None
+            print('Agent server stopped.')
+
+    def _show_agent_server_dialog(self):
+        """Start/stop the agent server and show how to connect an agent CLI from
+        any terminal (route A; the Support tab, Stage 3, will launch it in-app)."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Agent Server (Support Astronomer — experimental)')
+        dlg.setMinimumWidth(ui_px(620))
+        lay = QVBoxLayout(dlg)
+        intro = QLabel('Lets an AI agent you have installed (Claude Code, Codex, …) see and, in '
+                       'later builds, drive this HyperCube window through MCP. The server listens '
+                       'on this computer only and needs the session token below. This build\'s '
+                       'tools are read-only.')
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        status = QLabel()
+        status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(status)
+        cmds = QtWidgets.QPlainTextEdit()
+        cmds.setReadOnly(True)
+        cmds.setMinimumHeight(ui_px(150))
+        lay.addWidget(cmds)
+        row = QHBoxLayout()
+        start_btn, copy_btn, close_btn = QPushButton(), QPushButton('Copy'), QPushButton('Close')
+        row.addWidget(start_btn)
+        row.addStretch(1)
+        row.addWidget(copy_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+
+        def refresh():
+            tr = getattr(self, '_agent_transport', None)
+            if tr is not None and tr.running:
+                n = len(self._agent_server.tools)
+                clients = ', '.join(f"{c['name']} {c['version']}" for c in self._agent_server.clients[-3:])
+                status.setText(f'<b>Running</b> at {tr.url} — {n} tools'
+                               + (f'<br>Connected: {clients}' if clients else ''))
+                start_btn.setText('Stop server')
+                cmds.setPlainText(
+                    '# Claude Code, in any terminal:\n'
+                    + hcagent.shell_line(hcagent.claude_command(tr.url, tr.token)) + '\n\n'
+                    + '# Codex:\n'
+                    + f'export {hcagent.TOKEN_ENV}={tr.token}\n'
+                    + hcagent.shell_line(hcagent.codex_command(tr.url)) + '\n\n'
+                    + '# stdio-only clients (e.g. Claude Desktop): command "python3", args\n'
+                    + f'#   ["{Path(__file__).with_name("hypercube_mcp_bridge.py")}"]\n')
+            else:
+                status.setText('<b>Stopped.</b>')
+                start_btn.setText('Start server')
+                cmds.setPlainText('')
+            copy_btn.setEnabled(bool(cmds.toPlainText()))
+
+        def toggle():
+            tr = getattr(self, '_agent_transport', None)
+            if tr is not None and tr.running:
+                self.stop_agent_server()
+            else:
+                try:
+                    self.start_agent_server()
+                except Exception as e:
+                    QMessageBox.warning(dlg, 'Agent server', f'Could not start: {e}')
+            refresh()
+        start_btn.clicked.connect(toggle)
+        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(cmds.toPlainText()))
+        close_btn.clicked.connect(dlg.accept)
+        refresh()
+        dlg.exec_()
 
     def add_menu_action(self, menu, text, slot, needs_fit=False):
         """Add an action to a top menu ('File', 'Cube', 'Fit', …) — for local
@@ -10131,13 +11151,23 @@ class ViewerWindow(QMainWindow):
             viewer_window=self, df=df, df_cont=df_cont, current_line=''
         )
         self.fit_params_dock = _FitDockPanel(self.right_splitter)
-        self.fit_params_dock.setWidget(self.fit_params_window.centralWidget())
+        # The Workbench: Fit Parameters is its pinned first tab; tools join it
+        # as further tabs (HyperCube_Workbench_SPEC.md).
+        self.workbench = hcwb.Workbench(self.fit_params_dock)
+        self.workbench.set_pinned(self.fit_params_window.centralWidget(), 'Fit Parameters')
+        self.fit_params_dock.setWidget(self.workbench)
+        # Tools dock here as tabs; `tool_host` is the one place they open,
+        # float, dock back and close.
+        self.tool_host = hcwb.ToolHost(self, self.workbench, self._expand_workbench)
+        self._workbench_status_timer = QTimer(self)
+        self._workbench_status_timer.timeout.connect(self._refresh_workbench_status)
+        self._workbench_status_timer.start(1000)
         self.fit_params_dock.visibilityChanged.connect(self._on_dock_visibility_changed)
         self.right_splitter.addWidget(self.fit_params_dock)
         self.right_splitter.setStretchFactor(0, 3)
         self.right_splitter.setStretchFactor(1, 2)
         self.fit_params_dock.hide()
-        self.open_fit_params_button.setText("▼  Fit Parameters")
+        self.open_fit_params_button.setText("▲  Workbench · Fit Parameters")
 
     def _ensure_fit_params_open_and_add_region(self):
         """Called after each interactive continuum draw (D/S/P keys).
@@ -10148,28 +11178,47 @@ class ViewerWindow(QMainWindow):
         new_id = len(df_cont) - 1  # index of the region just added
         if self.fit_params_dock is None:
             self._init_fit_params_dock()
-        if not self.fit_params_dock.isVisible():
-            self._show_fit_dock()
+        self._show_fit_dock()   # drawing a region always lands on Fit Parameters
         self.fit_params_window.add_spectral_frame(
             f"Spectral Region {new_id + 1}", df_cont, df, ID=new_id, addframe=False
         )
 
+    def _refresh_workbench_status(self):
+        """Pinned tab label carries status: 'Fit Parameters — 3 regions · fitted'."""
+        wb = getattr(self, 'workbench', None)
+        if wb is None:
+            return
+        n = len(df_cont) if isinstance(globals().get('df_cont'), pd.DataFrame) else 0
+        fitted = isinstance(globals().get('df_fit'), pd.DataFrame) and len(df_fit) > 0
+        parts = []
+        if n:
+            parts.append(f"{n} region{'s' if n != 1 else ''}")
+        if fitted:
+            parts.append('fitted')
+        wb.set_pinned_title('Fit Parameters' + (' — ' + ' · '.join(parts) if parts else ''))
+
     def toggle_fit_params_dock(self):
-        """Toggle the Fit Parameters panel between docked and hidden states."""
+        """⌘J / the status-bar button: open the Workbench on Fit Parameters, or
+        collapse it. With another tab in front, the first press brings Fit
+        Parameters forward rather than collapsing."""
         if self.fit_params_dock is None:
             self._init_fit_params_dock()
+        wb = getattr(self, 'workbench', None)
+        if self.fit_params_dock.isVisible() and wb is not None and not wb.pinned_is_current():
+            wb.show_pinned()
+            return
         if self.fit_params_dock.isVisible():
             self.fit_params_dock.hide()
-            self.open_fit_params_button.setText("▼  Fit Parameters")
+            self.open_fit_params_button.setText("▲  Workbench · Fit Parameters")
         else:
             self._show_fit_dock()
 
     def _on_dock_visibility_changed(self, visible):
         """Keep the toggle button label and View menu checkmark in sync."""
         if visible:
-            self.open_fit_params_button.setText("▲  Fit Parameters")
+            self.open_fit_params_button.setText("▼  Workbench · Fit Parameters")
         else:
-            self.open_fit_params_button.setText("▼  Fit Parameters")
+            self.open_fit_params_button.setText("▲  Workbench · Fit Parameters")
         act = getattr(self, '_act_show_fit_dock', None)
         if act is not None:
             act.blockSignals(True)
@@ -10186,6 +11235,13 @@ class ViewerWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Override closeEvent to ensure the console is still active after closing the window"""
+        sp = getattr(self, '_support_panel', None)
+        if sp is not None:
+            try:
+                sp.shutdown()                  # end the terminal's shell / agent
+            except RuntimeError:
+                pass
+        self.stop_agent_server()
         app = QApplication.instance()
         if app:
             app.quit()  # Quit the QApplication when the window is closed
@@ -10240,11 +11296,14 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         layout.addWidget(self.scroll_area, 1)
 
-        # ── Embedded fit-progress bar ──────────────────────────────────────
-        self.fit_progress_frame = QFrame()
-        self.fit_progress_frame.setObjectName('fit_progress_frame')
-        self.fit_progress_frame.setFrameShape(QFrame.StyledPanel)
-        _pf = QHBoxLayout(self.fit_progress_frame)
+        # ── Fit-progress bar (cube fit, Rectify, stellar cube fit) ──────────
+        # Shown along the bottom of the MAIN window, not inside this panel: the
+        # Workbench may be collapsed, scrolled or showing another tab while a
+        # long fit runs. `fit_progress_frame` is the strip itself, so every
+        # setVisible / isVisible call shows and hides the whole strip.
+        _pframe = QFrame()
+        _pframe.setObjectName('fit_progress_frame')
+        _pf = QHBoxLayout(_pframe)
         _pf.setContentsMargins(8, 3, 8, 3)
         _pf.setSpacing(8)
         self.fit_progress_label = QLabel('')
@@ -10259,9 +11318,22 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         _pf.addWidget(self.fit_progress_label)
         _pf.addWidget(self.fit_progress_bar, 1)
         _pf.addWidget(self.fit_cancel_button)
+        self.fit_progress_frame = QtWidgets.QToolBar('Fit progress', viewer_window)
+        self.fit_progress_frame.setObjectName('FitProgressStrip')
+        self.fit_progress_frame.setMovable(False)
+        self.fit_progress_frame.setFloatable(False)
+        self.fit_progress_frame.setStyleSheet(
+            'QToolBar#FitProgressStrip { background:#14171f; border-top:1px solid #252b38;'
+            ' padding:1px; spacing:0; }')
+        _pframe.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        self.fit_progress_frame.addWidget(_pframe)
+        try:
+            viewer_window.addToolBarBreak(Qt.BottomToolBarArea)        # its own row
+            viewer_window.addToolBar(Qt.BottomToolBarArea, self.fit_progress_frame)
+        except Exception:
+            layout.addWidget(self.fit_progress_frame)     # no main window: keep it here
         self.fit_progress_frame.setVisible(False)
         self._fit_cancelled = False
-        layout.addWidget(self.fit_progress_frame)
 
         # Container for spectral region cards inside the scroll area
         self.scroll_container = QWidget()
@@ -10613,10 +11685,19 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         _hidden_cont_cols = {'region_ID', 'lineactor',
                              'cont_type', 'knots_x', 'knots_y_0', 'knots_y_fit',
                              'poly_degree', 'poly_coef_0', 'poly_coef_fit'}
+        # Stellar-only columns (present once any region is stellar) are not
+        # parameters of a linear region; shown, they cost the card ~200 px.
+        _hidden_cont_cols |= {c for c in df_cont.columns if str(c).startswith('stellar_')}
         # Add Labels (continuum button labels)
         for col, col_name in enumerate(df_cont.columns):
             if col_name not in _hidden_cont_cols:
                 label = QLabel(col_name)
+                # May shrink (clipped, full name in the tooltip): at full text
+                # width these headers set the card's minimum, and once that
+                # exceeds the panel Qt squeezes every column — the line names too.
+                label.setToolTip(str(col_name))
+                label.setMinimumWidth(1)
+                label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
                 # label.setStyleSheet("""
                 #     font-family: "Segoe UI";
                 #     font-size: 12pt;
@@ -10753,7 +11834,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         else:
             lo_str = _fmt_param(lo_raw, lo_col) or ('-inf' if col_name == 'Centroid_0' else '0')
             hi_str = _fmt_param(hi_raw, hi_col) or 'inf'
-            unit = ' Å' if col_name == 'Centroid_0' else ''
+            unit = f' {wave_label()}' if col_name == 'Centroid_0' else ''
 
         if col_name == 'Centroid_0':
             has_custom = (not np.isnan(lo_raw) and np.isfinite(lo_raw)) or (not np.isnan(hi_raw) and np.isfinite(hi_raw))
@@ -10835,7 +11916,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 ctype = str(r.get('cont_type', 'linear') or 'linear')
                 x1, x2 = _safe_float(r.get('x1')), _safe_float(r.get('x2'))
                 if np.isfinite(x1) and np.isfinite(x2):
-                    parts.append(f"{ctype} · {x1:.0f}–{x2:.0f} Å")
+                    _d = wave_decimals() - 2
+                    parts.append(f"{ctype} · {x1:.{_d}f}–{x2:.{_d}f} {wave_label()}")
                 else:
                     parts.append(ctype)
         if isinstance(df, pd.DataFrame) and 'region_ID' in df.columns and len(df) > 0:
@@ -10859,6 +11941,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             button.set_cell_role("map")
             button.setCursor(Qt.PointingHandCursor)
             button.setToolTip(f"Click to display {col_name} 2D map on the cube")
+            button._map_key = (int(np.int64(region_id)), str(button_name))
+            self._mark_map_button(button)
             button.clicked.connect(partial(self.on_fit_button_click, frame_id=region_id, button_name=button_name))
             return
         button.clicked.connect(partial(self.on_button_click, data_frame=df, frame_id=region_id, button_name=button_name))
@@ -10867,6 +11951,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             face, tip = self._format_line_name_face(row_series)
             button.setText(face)
             button.setToolTip(tip)
+            _FastToolTip.install(button)
             _clr = self._line_overlay_color(row_series['Line_ID'])
             if _clr:
                 button.setStyleSheet(
@@ -10961,6 +12046,25 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             print(f'Map refresh skipped: {e}')
             self.viewer_window._map_refresher = None
 
+    def _mark_map_button(self, button):
+        """Highlight `button` iff its map is the one the cube view shows."""
+        on = getattr(button, '_map_key', None) == getattr(self.viewer_window, '_shown_param_map', None)
+        if bool(button.property('activeMap')) != on:
+            button.setProperty('activeMap', on)
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+    def sync_map_buttons(self):
+        # The region cards live in the scroll area, which is re-parented into the
+        # Workbench: self.findChildren would not see them.
+        root = getattr(self, 'scroll_area', None) or self
+        for b in root.findChildren(FrameButton):
+            if getattr(b, '_map_key', None) is not None:
+                try:
+                    self._mark_map_button(b)
+                except RuntimeError:          # deleted with a rebuilt region card
+                    pass
+
     def on_fit_button_click(self, frame_id, button_name):
         print(f'frame ID: {frame_id}, button name: {button_name}')
         # Remember this map so a later fit/rectify pass can re-render it.
@@ -11033,7 +12137,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             
             # Colorbar label: the line's name plus the quantity's unit, so a
             # velocity map is not confused with a centroid map.
-            _units = {'amp_fit': flux_unit_str(), 'cen_fit': 'Å',
+            _units = {'amp_fit': flux_unit_str(), 'cen_fit': wave_label(),
                       'vel_fit': 'km/s', 'sigma_fit': 'km/s'}
             _names = {'amp_fit': 'amplitude', 'cen_fit': 'centroid',
                       'vel_fit': 'velocity', 'sigma_fit': 'σ'}
@@ -11048,7 +12152,13 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
             # fig,ax=plt.subplots()
             # ax.imshow(image_array,origin='lower',aspect='auto',cmap=cmap)
-            self.viewer_window.draw_image(image_array, cmap=cmap, scale=scale,from_fits=False)
+            # Tell the viewer WHICH map this is, so its button stays highlighted
+            # for exactly as long as this map is what the cube view shows.
+            self.viewer_window._drawing_param_map = (int(np.int64(frame_id)), str(button_name))
+            try:
+                self.viewer_window.draw_image(image_array, cmap=cmap, scale=scale, from_fits=False)
+            finally:
+                self.viewer_window._drawing_param_map = None
 
     # Quality-map menu: (label, df_fit column, colormap, center-on-zero?)
     QUALITY_MAPS = [
@@ -11154,7 +12264,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
                 writer.writerow([self.viewer_window.WLscalefactor,
                                  self.viewer_window.fluxscalefactor,
-                                 flux_unit_str(), 'Angstrom', 'km/s']
+                                 flux_unit_str(), wave_unit_name(), 'km/s']
                                 + list(_ss.values()))
     
                 # Insert an empty row to separate the sections
@@ -11236,6 +12346,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 df_values = line_data[1:]
                 df = pd.DataFrame(df_values, columns=df_columns)
                 df = from_export_units(df)          # σ km/s → Å, strip unit suffixes
+                check_csv_wave_unit([df_cont, df], 'this model CSV')
     
                 # Convert numeric columns in df
                 float_columns = [
@@ -11744,7 +12855,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             line_specs = [
                 ('amp_fit',   'amplitude',      False, '<',    None),
                 ('flux',      'flux',           False, '<',    None),
-                ('cen_fit',   'centroid (Å)',   False, '>',    None),
+                ('cen_fit',   f'centroid ({wave_label()})',   False, '>',    None),
                 ('vel_fit',   'velocity (km/s)', True, 'abs>', 500.0),
                 ('sigma_fit', 'σ (km/s)',       False, '>',    300.0),
             ]
@@ -11957,6 +13068,11 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                                      QComboBox, QDoubleSpinBox, QPushButton,
                                      QDialogButtonBox, QFrame, QMessageBox)
 
+        vw = self.viewer_window
+        # A Workbench tab (HyperCube_Workbench_SPEC.md Stage 3): one instance,
+        # brought forward if already open; Rectify runs a pass and leaves it open.
+        if vw.tool_host.bring_front('rectify'):
+            return
         if len(df_fit) == 0:
             QMessageBox.information(self, 'Rectify Bad Fits',
                                     'No fitted spaxels found. Run Fit Cube first.')
@@ -12068,7 +13184,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                                   'column': None})
             return specs
 
-        _specs = _row_specs()
+        _specs = _row_specs()   # mutated in place by _reload_maps (closures hold it)
 
         def _fill_criteria(state=None):
             """Populate the table. `state` is an optional {label: (enabled, op,
@@ -12352,12 +13468,16 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             dlg, 'Rectify — Help', HELP))
         btn_row.addWidget(help_btn)
         btn_row.addStretch()
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText('Rectify')
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        btn_row.addWidget(buttons)
+        run_btn = QPushButton('Rectify')
+        run_btn.setDefault(True)
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(run_btn)
+        btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
+        run_status = QLabel('')
+        run_status.setWordWrap(True)
+        layout.addWidget(run_status)
 
         def _remember():
             self._rectify_settings = {
@@ -12373,27 +13493,94 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 'mode': mode_combo.currentData(),
             }
 
-        # Remember on Cancel too: closing the window is not a reason to throw
+        # Remember on Close too: closing the panel is not a reason to throw
         # away the limits the user just dialled in.
         dlg.finished.connect(lambda *_: _remember())
 
-        if dlg.exec_() != QDialog.Accepted:
-            return
+        # ── Stale rule ───────────────────────────────────────────────────
+        # The rows hold each map's VALUES as of the last load. A Rectify pass,
+        # a new Fit Cube, a loaded fit/session or another cube changes df_fit
+        # underneath the open panel, so the maps are rebuilt (keeping the
+        # user's ticks, operators and limits, which are keyed by row label).
+        def _fit_sig():
+            d = globals().get('df_fit')
+            if not isinstance(d, pd.DataFrame) or len(d) == 0:
+                return None
+            col = next((c for c in ('qa_core_cont_ratio', 'rchisq_w', 'chisqr', 'amp_fit')
+                        if c in d.columns), None)
+            tot = (float(np.nansum(pd.to_numeric(d[col], errors='coerce').to_numpy()))
+                   if col else 0.0)
+            return (id(d), len(d), tot)
+        state = {'sig': _fit_sig(), 'busy': False}
 
-        criteria = _read_criteria()
-        flagged, _n_tot, _n_nf = _flagged_set()
-        if not flagged:
-            QMessageBox.information(
-                self, 'Rectify Bad Fits',
-                'No spaxels are flagged by the current rules.\n\n'
-                'Tick a metric, loosen a limit, or enable "Also re-fit failed '
-                'spaxels".')
-            return
-        self.fit_cube(refit=True, bad_spaxels_override=flagged,
-                      criteria=criteria,
-                      seeds_k=k_spin.value(), radius_cap=rad_spin.value(),
-                      max_passes=pass_spin.value(),
-                      never_worse=never_worse_chk.isChecked())
+        def _reload_maps():
+            new_maps = self._rectify_available_maps() if state['sig'] is not None else []
+            if not new_maps:
+                crit_table.setRowCount(0)
+                _specs[:] = []
+                preview.setText('<i>No fit to rectify — run Fit Cube (or load a fit).</i>')
+                run_btn.setEnabled(False)
+                return
+            keep = {sp['label']: (en, op, thr) for sp, en, op, thr in _read_rows()}
+            maps[:] = new_maps
+            _specs[:] = _row_specs()
+            _fill_criteria(keep or (getattr(self, '_rectify_settings', None) or {}).get('rows'))
+            run_btn.setEnabled(not state['busy'])
+            _refresh_count()
+
+        def _check_stale():
+            if not vw.tool_host.is_open('rectify'):
+                stale_timer.stop()
+                return
+            if state['busy']:
+                return
+            sig = _fit_sig()
+            if sig != state['sig']:
+                state['sig'] = sig
+                _reload_maps()
+        stale_timer = QTimer(dlg)
+        stale_timer.timeout.connect(_check_stale)
+
+        def _run():
+            if state['busy']:
+                return
+            _remember()
+            criteria = _read_criteria()
+            flagged, _n_tot, _n_nf = _flagged_set()
+            if not flagged:
+                run_status.setText('No spaxels are flagged by the current rules. Tick a '
+                                   'metric, loosen a limit, or enable "Also re-fit failed '
+                                   'spaxels".')
+                return
+            state['busy'] = True
+            run_btn.setEnabled(False)
+            run_status.setText(f'Re-fitting {len(flagged)} spaxels…')
+            QApplication.processEvents()
+            try:
+                self.fit_cube(refit=True, bad_spaxels_override=flagged,
+                              criteria=criteria,
+                              seeds_k=k_spin.value(), radius_cap=rad_spin.value(),
+                              max_passes=pass_spin.value(),
+                              never_worse=never_worse_chk.isChecked())
+                run_status.setText(f'✓ Rectify pass done on {len(flagged)} flagged spaxels. '
+                                   'The criteria below now reflect the updated fit; '
+                                   'run again to keep repairing.')
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                run_status.setText(f'Rectify failed: {type(e).__name__}: {e}')
+            finally:
+                state['busy'] = False
+                state['sig'] = _fit_sig()
+                if vw.tool_host.is_open('rectify'):
+                    _reload_maps()
+                    # The user ran this from the Rectify tab: keep it in front
+                    # (a finished fit otherwise brings Fit Parameters forward).
+                    vw.tool_host.bring_front('rectify')
+        run_btn.clicked.connect(_run)
+
+        stale_timer.start(1000)
+        vw.tool_host.adopt('rectify', dlg, 'Rectify Bad Fits')
 
     def _mask_keep_field(self, m, op, thresh):
         """Build (keep_field, mask_array) for the current map criterion.
@@ -12471,6 +13658,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         vw = self.viewer_window
         if FITS_DATA is None or np.ndim(FITS_DATA) != 3:
             QMessageBox.information(self, 'Self-Sky', 'Open a cube first.')
+            return
+        if vw.tool_host.bring_front('selfsky'):
             return
 
         wl, live = self._selfsky_white_light()
@@ -12968,7 +14157,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         b_close.clicked.connect(dlg.close)
 
         _refresh(); _refresh_buttons()
-        dlg.show()
+        vw.tool_host.adopt('selfsky', dlg, 'Self-Sky')
 
     def _selfsky_sync_title(self):
         """Keep the active correction visible — a corrected cube must never look
@@ -13131,6 +14320,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                                      QHeaderView, QAbstractItemView)
 
         vw = self.viewer_window
+        if vw.tool_host.bring_front('mask'):
+            return
 
         maps = self._rectify_available_maps()
         # The channel map needs no fit, so it is offered even when nothing has
@@ -13626,8 +14817,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         # this feature is for. The reference must be held or Python garbage-
         # collects the dialog the moment this method returns.
         self._mask_dlg = dlg
-        dlg.show()
-        dlg.raise_()
+        vw.tool_host.adopt('mask', dlg, 'Mask Spaxels')
 
     def _params_from_fit_row(self, base_params, rows):
         """Seed a copy of base_params from a neighbour spaxel's fitted values.
@@ -13898,7 +15088,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         map_specs = [
             # (HDU stem, value column, error column, converter, BUNIT)
             ('amp',   'amp_fit',   'amp_std',   None,             _flux_bunit),
-            ('cen',   'cen_fit',   'cen_std',   None,             'Angstrom'),
+            ('cen',   'cen_fit',   'cen_std',   None,             wave_unit_name()),
             ('vel',   'vel_fit',   'vel_std',   None,             'km/s'),
             ('sigma', 'sigma_fit', 'sigma_std', 'kms',            'km/s'),
         ]
@@ -14371,7 +15561,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
             writer.writerow([self.viewer_window.WLscalefactor,
                              self.viewer_window.fluxscalefactor,
-                             flux_unit_str(), 'Angstrom', 'km/s']
+                             flux_unit_str(), wave_unit_name(), 'km/s']
                             + list(_ss.values()))
 
             # Insert an empty row to separate the sections
@@ -14512,6 +15702,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             df_fit = df_fit.apply(pd.to_numeric, errors='ignore')
             # Back to internal units/names (σ → Å); accepts older CSVs too.
             df_fit = from_export_units(df_fit)
+            check_csv_wave_unit([df, df_fit], 'this fit CSV')
 
             # Optional df_stellar section (per-spaxel stellar kinematics → maps).
             df_stellar = pd.DataFrame({})
@@ -15213,8 +16404,27 @@ class FitParamsWindow(QtWidgets.QMainWindow):
             traceback.print_exc()
             QMessageBox.critical(None, 'Smart Constraints', f'{type(e).__name__}: {e}')
 
+    def _smart_constraints_model_sig(self):
+        """Fingerprint of everything a Smart Constraints plan is computed
+        from: the line table and the redshift. A plan previewed against one
+        model must not be applied to another."""
+        try:
+            z = df_obs.loc[0, 'redshift'] if len(df_obs) else None
+        except Exception:
+            z = None
+        try:
+            body = df.to_json(default_handler=str)
+        except Exception:
+            body = repr(df.values.tolist())
+        return (len(df), hash(body), str(z))
+
     def _open_smart_constraints_impl(self):
         global df
+        vw = self.viewer_window
+        # A Workbench tab (HyperCube_Workbench_SPEC.md Stage 3): one instance,
+        # brought forward if already open; Apply leaves it open.
+        if vw.tool_host.bring_front('smart_constraints'):
+            return
         if len(df) == 0:
             QMessageBox.information(self, 'Smart Constraints',
                                      'No lines in the model yet — add lines first.')
@@ -15469,7 +16679,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         preview_box.setMinimumHeight(ui_px(160))
         v.addWidget(preview_box)
 
-        state = {'plan': None}
+        state = {'plan': None, 'sig': None}
 
         def _current_settings():
             try:
@@ -15497,7 +16707,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
 
         def _preview():
             settings = _current_settings()
-            line_lib = _load_line_library() if settings['split_ionization'] else None
+            line_lib = _line_library_in_wave_unit() if settings['split_ionization'] else None
             plan = hcsc.build_plan(
                 df, settings['scenario'],
                 split_ionization=settings['split_ionization'],
@@ -15514,13 +16724,35 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 ip_threshold=settings['ip_threshold'],
                 line_library=line_lib)
             state['plan'] = plan
+            state['sig'] = self._smart_constraints_model_sig()
             preview_box.setPlainText('\n'.join(plan.summary_lines))
-            apply_btn.setEnabled(True)
+            _sync_apply()
 
-        def _invalidate_preview():
+        def _sync_apply():
+            ed = self._edit_mode()
+            apply_btn.setEnabled(state['plan'] is not None and not ed)
+            apply_btn.setToolTip('Disabled while editing a single spaxel (schema is locked)'
+                                 if ed else 'Write the previewed constraints into the model')
+
+        def _invalidate_preview(msg='(settings changed — click Preview to refresh)'):
             state['plan'] = None
-            apply_btn.setEnabled(False)
-            preview_box.setPlainText('(settings changed — click Preview to refresh)')
+            state['sig'] = None
+            _sync_apply()
+            preview_box.setPlainText(msg)
+
+        # Stale rule: the panel stays open while the user edits the model,
+        # loads a session or opens another cube. A preview computed from an
+        # earlier model is dropped as soon as the model differs from it.
+        def _check_stale():
+            if not vw.tool_host.is_open('smart_constraints'):
+                stale_timer.stop()
+                return
+            _sync_apply()
+            if state['plan'] is not None and state['sig'] != self._smart_constraints_model_sig():
+                _invalidate_preview('(the model changed since this preview — '
+                                    'click Preview to recompute)')
+        stale_timer = QTimer(dlg)
+        stale_timer.timeout.connect(_check_stale)
 
         for w in (kgroup_cb, ion_cb, rel_cb, bounds_cb, dens_fix, dens_float,
                   balmer_float, balmer_fix, side_cb, vel_cb):
@@ -15546,21 +16778,30 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         preview_btn.clicked.connect(_preview)
         apply_btn = QPushButton('Apply', dlg)
         apply_btn.setEnabled(False)
-        cancel_btn = QPushButton('Cancel', dlg)
+        cancel_btn = QPushButton('Close', dlg)
         cancel_btn.clicked.connect(dlg.reject)
         brow.addWidget(help_btn); brow.addStretch()
         brow.addWidget(preview_btn); brow.addWidget(apply_btn); brow.addWidget(cancel_btn)
         v.addLayout(brow)
 
         def _apply():
-            if state['plan'] is None:
+            if state['plan'] is None or self._edit_mode():
                 return
-            self._apply_smart_constraint_plan(state['plan'])
-            dlg.accept()
+            if state['sig'] != self._smart_constraints_model_sig():
+                _invalidate_preview('(the model changed since this preview — '
+                                    'click Preview to recompute)')
+                return
+            plan = state['plan']
+            self._apply_smart_constraint_plan(plan)
+            # The panel stays open. Applying changed the model, so this plan
+            # is spent: the next Apply needs a fresh Preview.
+            _invalidate_preview('✓ Applied to the model.\n\n' + '\n'.join(plan.summary_lines)
+                                + '\n\n(click Preview to recompute against the updated model)')
         apply_btn.clicked.connect(_apply)
 
         _invalidate_preview()
-        dlg.exec_()
+        stale_timer.start(1000)
+        vw.tool_host.adopt('smart_constraints', dlg, 'Smart Constraints')
 
     def _apply_smart_constraint_plan(self, plan):
         """Write a HyperCube_SmartConstraints.SmartConstraintPlan into the
@@ -16845,6 +18086,12 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         # Any fit map on screen is now stale — re-render it from the new df_fit.
         self.refresh_displayed_map()
         self._update_fit_actions()
+        # A finished fit brings Fit Parameters to the front of the Workbench
+        # (without expanding it if the user collapsed it).
+        _wb = getattr(vw, 'workbench', None)
+        if _wb is not None:
+            _wb.show_pinned()
+        vw._refresh_workbench_status()
 
         print("Fitting complete for entire cube.")
 
@@ -16982,8 +18229,13 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         self.add_spectral_lines(ID, grid_layout, del_col=n_cols - 1)
 
         for col in range(n_cols):
-            grid_layout.setColumnStretch(col, 0 if col == n_cols - 1 else 1)
+            # Line Name gets 1.5x the share of a parameter column: names like
+            # "[N II]_6583_b" were truncated at an equal share.
+            grid_layout.setColumnStretch(col, 0 if col == n_cols - 1 else (3 if col == 0 else 2))
             grid_layout.setColumnMinimumWidth(col, 0)
+        # Stretch only shares out SPARE width, and a docked panel has none, so the
+        # name column also gets a floor wide enough for "[N II]_6583_b".
+        grid_layout.setColumnMinimumWidth(0, ui_px(112))
 
         # ── Append to vertical scroll layout ────────────────────────────────
         # Insert before the trailing stretch if one exists, otherwise just append
@@ -17314,6 +18566,8 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         rp_edit = QLineEdit('' if current_rp == 'nan' else current_rp)
         rp_edit.setPlaceholderText('e.g. 3000')
         form.addRow('Source name:', name_edit)
+        coords_box = SourceCoordsBox(self.viewer_window, dialog)
+        form.addRow(coords_box)
         form.addRow('Redshift (z):', z_edit)
         form.addRow('Resolving power (R):', rp_edit)
         layout.addLayout(form)
@@ -17403,56 +18657,13 @@ class FitParamsWindow(QtWidgets.QMainWindow):
                 status.setText(f'NED query failed: {e}')
 
         def _query_ned_by_coords():
-            try:
-                ra  = float(FITS_HEADER.get('CRVAL1', FITS_HEADER.get('RA', '')))
-                dec = float(FITS_HEADER.get('CRVAL2', FITS_HEADER.get('DEC', '')))
-            except (TypeError, ValueError):
-                status.setText('Could not read RA/Dec from FITS header.')
-                return
-            status.setText(f'Querying NED at RA={ra:.5f}, Dec={dec:.5f}...')
-            dialog.repaint()
-            try:
-                try:
-                    from astroquery.ipac.ned import Ned
-                    import astropy.units as u
-                    from astropy.coordinates import SkyCoord
-                    coord = SkyCoord(ra=ra, dec=dec, unit='deg')
-                    result = Ned.query_region(coord, radius=0.5 * u.arcmin)
-                    if len(result) == 0:
-                        raise ValueError('No objects found')
-                    ned_name = str(result['Object Name'][0])
-                    ned_z    = float(result['Redshift'][0])
-                except ImportError:
-                    import urllib.request
-                    url = (f'https://ned.ipac.caltech.edu/cgi-bin/nph-objsearch'
-                           f'?search_type=Near+Position+Search&ra={ra}&dec={dec}'
-                           f'&radius=0.5&of=ascii_tab&list_limit=1&img_stamp=false'
-                           f'&zv_breaker=30000&out_csys=Equatorial&out_equinox=J2000.0')
-                    req = urllib.request.Request(url, headers={'User-Agent': 'HyperCube/1.0'})
-                    with urllib.request.urlopen(req, timeout=10) as r:
-                        text = r.read().decode('utf-8', errors='replace')
-                    lines_t = [l for l in text.splitlines() if l and not l.startswith('#')]
-                    if len(lines_t) < 2:
-                        raise ValueError('No NED object within 0.5 arcmin of coordinates.')
-                    header = lines_t[0].split('\t')
-                    row    = lines_t[1].split('\t')
-                    d = dict(zip(header, row))
-                    ned_name = d.get('Object Name', '').strip()
-                    z_str    = d.get('Redshift', '').strip()
-                    ned_z    = float(z_str) if z_str else None
-
-                if ned_z is None:
-                    # Keep the user's label here too; only fill it in if blank.
-                    _lbl = name_edit.text().strip() or ned_name
-                    status.setText(f'NED matched {ned_name} — no redshift there.')
-                    name_edit.setText(_lbl)
-                    df_obs.loc[0, 'sourcename'] = _lbl
-                    self.source_name_button.setText(f'Source: {_lbl}')
-                else:
-                    _apply_result(ned_name, ned_z)
-                    status.setText(f'Found: {ned_name}   z = {ned_z:.6f}')
-            except Exception as e:
-                status.setText(f'NED query failed: {e}')
+            def _no_z(ned_name):
+                # Keep the user's label; only fill it in if blank.
+                _lbl = name_edit.text().strip() or ned_name
+                name_edit.setText(_lbl)
+                df_obs.loc[0, 'sourcename'] = _lbl
+                self.source_name_button.setText(f'Source: {_lbl}')
+            resolve_coords_with_ned(coords_box, status, dialog, _apply_result, _no_z)
 
         def _commit():
             global R_PROVENANCE
@@ -18493,7 +19704,7 @@ class FitParamsWindow(QtWidgets.QMainWindow):
         dialog = QDialog(self.viewer_window)
         dialog.setWindowTitle(f'{param} — Value & Bounds')
         form = QFormLayout(dialog)
-        _unit = ' [km/s]' if _is_sigma else (' [Å]' if param == 'Centroid_0' else '')
+        _unit = ' [km/s]' if _is_sigma else (f' [{wave_label()}]' if param == 'Centroid_0' else '')
         text_box_p = QLineEdit(current_val)
         min_box = QLineEdit(lo_init)
         max_box = QLineEdit(hi_init)
