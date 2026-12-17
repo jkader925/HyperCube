@@ -64,8 +64,12 @@ def agent_argv(command, shell=None):
     import shlex
     shell = shell or hcpty.login_shell()
     show = shlex.quote(f'$ {command}')
-    return [shell, '-l', '-i', '-c',
-            f"printf '\\033[2m%s\\033[0m\\n' {show}; {command}; exec {shlex.quote(shell)} -l"]
+    script = f"printf '\\033[2m%s\\033[0m\\n' {show}; {command}; exec {shlex.quote(shell)} -l"
+    if hcpty.is_csh(shell):
+        # csh/tcsh refuse `-l` beside other flags; `-c` still reads ~/.tcshrc
+        # (or ~/.cshrc), where csh users set PATH.
+        return [shell, '-c', script]
+    return [shell, '-l', '-i', '-c', script]
 
 
 class _ClickReleasesFocus(QObject):

@@ -484,7 +484,12 @@ def find_cli(name, shell=None, timeout=8.0):
     import shutil
     shell = shell or os.environ.get('SHELL') or '/bin/zsh'
     try:
-        out = subprocess.run([shell, '-l', '-c', f'command -v {shlex.quote(name)}'],
+        if os.path.basename(shell).lstrip('-') in ('csh', 'tcsh'):
+            # csh/tcsh: `-l` must be the sole flag, and there is no `command -v`.
+            probe = [shell, '-c', f'which {shlex.quote(name)}']
+        else:
+            probe = [shell, '-l', '-c', f'command -v {shlex.quote(name)}']
+        out = subprocess.run(probe,
                              capture_output=True, text=True, timeout=timeout,
                              stdin=subprocess.DEVNULL)
         lines = [l.strip() for l in out.stdout.splitlines() if l.strip().startswith('/')]

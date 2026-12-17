@@ -24,6 +24,12 @@ def login_shell():
     return os.environ.get('SHELL') or '/bin/zsh'
 
 
+def is_csh(shell):
+    """csh/tcsh accept `-l` only as their SOLE argument (`tcsh -l -c …` exits
+    with "Unknown option: `-l'"), and have no `command -v`."""
+    return os.path.basename(shell or '').lstrip('-') in ('csh', 'tcsh')
+
+
 class PtyProcess:
     def __init__(self, argv=None, env=None, cwd=None, cols=100, rows=30,
                  on_data=None, on_exit=None):
