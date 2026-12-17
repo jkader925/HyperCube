@@ -1,6 +1,5 @@
 name: HyperCube
 channels:
-  - http://ssb.stsci.edu/astroconda
   - defaults
 dependencies:
   - bzip2=1.0.8
