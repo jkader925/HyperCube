@@ -10,6 +10,14 @@ output formats, and every such change is called out under **Output format** belo
 
 ---
 
+## [v0.7.1] — 2026-12-17
+
+### Fixed
+- **Support Astronomer with a csh/tcsh login shell.** Launching Claude Code or Codex from the Support tab exited at once with ``Unknown option: `-l'``: tcsh accepts `-l` only as its sole argument. csh-family shells now start the agent with `-c` (which still reads `~/.tcshrc` / `~/.cshrc`) and return to a login shell when it exits; the installed-CLI check uses `which` there, as csh has no `command -v`.
+- **`hypercube.yml` installs again.** The retired AstroConda channel (`ssb.stsci.edu/astroconda`, no `osx-arm64` build and a failing certificate) is removed, so `conda env create -f hypercube.yml` no longer fails with `CondaSSLError`.
+
+---
+
 ## [v0.7.0] — 2026-12-10
 
 The **Support Astronomer** (experimental): AI agent CLIs (Claude Code, Codex) that see and

@@ -17,6 +17,8 @@ Development of HyperCube was funded in part by NSF Grant AST-2536603: "MAUNA: Mu
 
 ## What's New in v0.7.0
 
+> **v0.7.1 (2026-12-17)** fixes two installation problems in v0.7.0: the Support Astronomer now starts Claude Code / Codex when your login shell is tcsh or csh, and `hypercube.yml` no longer lists the retired AstroConda channel (which made `conda env create` fail with an SSL error).
+
 - **Support Astronomer (experimental): an AI agent that sees and drives HyperCube.** *Support → Support Astronomer (experimental)…* starts Claude Code or Codex (whichever you have installed) in a terminal tab inside HyperCube, already connected. Ask it in plain language to look at spectra, build a model, set bounds and constraints, fit a spaxel or the cube, run Rectify, mask spaxels, subtract self-sky, fit stellar continua, or add survey images and catalogs. You watch it work: a banner says what it is doing, a cyan box marks the spaxel it is looking at, **Pause** stops it, and the **Agent Log** lets you undo any action. It never writes into your FITS files, and it asks before anything slow or that writes files. See [Support Astronomer (experimental)](#support-astronomer-experimental).
 - **Infrared cubes in their own units.** The spectral axis stays in the cube's unit: µm for JWST and Spitzer IRS, Å for optical IFUs, in every label and in the CSV column names (`_um`). Spitzer IRS cubes from CUBISM / SIMLA now load (their table-based wavelength axis is read, and the raw-frame distortion cards a cube WCS rejects are removed). The line library gains the H I Paschen, Brackett, Pfund and Humphreys series and H₂ lines.
 - **Workbench:** Sky Layers, Mask Spaxels, Self-Sky, catalogs and the Support tab dock as tabs beside Fit Parameters; drag a tab off to float it.
@@ -586,7 +588,7 @@ Cite the version-specific DOI of the release that produced your results:
     title = "{HyperCube}",
      year = 2026,
     month = dec,
-  version = {v0.7.0},
+  version = {v0.7.1},
 publisher = {Zenodo},
       doi = {10.5281/zenodo.23247288},
       url = {https://doi.org/10.5281/zenodo.23247288}

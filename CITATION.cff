@@ -5,9 +5,9 @@ title: "HyperCube"
 authors:
   - family-names: "Kader"
     given-names: "Justin A."
-version: "0.7.0"
+version: "0.7.1"
 doi: 10.5281/zenodo.23247288
-date-released: 2026-12-10
+date-released: 2026-12-17
 identifiers:
   - type: doi
     value: 10.5281/zenodo.23247288
